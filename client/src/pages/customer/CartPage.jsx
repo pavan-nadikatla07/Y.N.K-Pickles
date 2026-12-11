@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../../context/CartContext.jsx';
-import { useAuth } from '../../context/AuthContext.jsx';
 import {
   Trash2,
   Plus,
@@ -9,72 +8,26 @@ import {
   ArrowRight,
   ShoppingBag,
   AlertTriangle,
-  ChevronLeft
+  ChevronLeft,
+  MessageCircle,
+  Package
 } from 'lucide-react';
-import { formatCurrency, formatPriceBasisLabel, formatUnit } from '../../utils/pricing.js';
+import { formatCurrency } from '../../utils/pricing.js';
 
-// Individual Cart Item with manual numeric entry
-const CartItemRow = ({ item, updateQuantity, removeItem, loading }) => {
-  const p = item.product;
-  const isGramUnit = p.measurementUnit === 'g';
-  const increment =
-    p.purchaseIncrement || (isGramUnit ? 100 : p.measurementUnit === 'piece' ? 1 : 0.5);
-  const minQty =
-    p.minPurchaseQty || (isGramUnit ? 100 : p.measurementUnit === 'piece' ? 1 : 0.25);
+// Individual Pack-Based Cart Item Row (controlled +/- buttons ONLY, no manual typing)
+const CartItemRow = ({ item, updatePacks, removeItem, loading }) => {
+  const p = item.product || {};
+  const itemName = item.productName || p.name || 'Pickle Product';
+  const itemImage = item.productImage || p.imageUrl || '';
+  const packSize = item.packSize || item.packLabel || '';
+  const pricePerPack = item.pricePerPack ?? item.packPrice ?? 0;
+  const numberOfPacks = item.numberOfPacks ?? item.packs ?? 1;
 
-  const [inputVal, setInputVal] = useState(String(item.quantity));
-  const [rowError, setRowError] = useState('');
+  const [imageError, setImageError] = useState(false);
 
-  useEffect(() => {
-    setInputVal(String(item.quantity));
-  }, [item.quantity]);
-
-  const handleInputChange = (e) => {
-    const raw = e.target.value;
-    setInputVal(raw);
-
-    if (raw === '') {
-      setRowError('Required');
-      return;
-    }
-
-    const parsed = parseFloat(raw);
-    if (isNaN(parsed) || parsed <= 0) {
-      setRowError('Invalid');
-      return;
-    }
-
-    if (parsed > p.stockQuantity) {
-      setRowError(`Max ${p.stockQuantity}`);
-      return;
-    }
-
-    if (parsed < minQty) {
-      setRowError(`Min ${minQty}`);
-      return;
-    }
-
-    setRowError('');
-    updateQuantity(p._id, parsed);
-  };
-
-  const handleIncrement = () => {
-    const next = Math.round((item.quantity + increment) * 100) / 100;
-    if (next <= p.stockQuantity) {
-      setInputVal(String(next));
-      setRowError('');
-      updateQuantity(p._id, next);
-    }
-  };
-
-  const handleDecrement = () => {
-    const prev = Math.round((item.quantity - increment) * 100) / 100;
-    if (prev >= minQty) {
-      setInputVal(String(prev));
-      setRowError('');
-      updateQuantity(p._id, prev);
-    }
-  };
+  const fallbackImage =
+    'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?auto=format&fit=crop&w=800&q=80';
+  const displayImage = imageError || !itemImage ? fallbackImage : itemImage;
 
   return (
     <div
@@ -82,82 +35,90 @@ const CartItemRow = ({ item, updateQuantity, removeItem, loading }) => {
         item.hasStockIssue ? 'border-amber-300 bg-amber-50/30' : 'border-cream-200'
       }`}
     >
-      {/* Product Info */}
-      <div className="flex items-center gap-4 flex-1">
+      {/* Product & Pack Info */}
+      <div className="flex items-center gap-4 flex-1 min-w-0">
         <img
-          src={p.imageUrl}
-          alt={p.name}
+          src={displayImage}
+          alt={itemName}
+          onError={() => setImageError(true)}
           className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover bg-cream-100 shrink-0"
         />
-        <div>
+        <div className="min-w-0">
           <h3 className="font-display font-bold text-gray-900 text-base leading-snug">
-            {p.name}
+            {itemName}
           </h3>
-          <p className="text-xs text-gray-500 mt-0.5">
-            Unit Price:{' '}
-            <span className="font-semibold text-gray-700">
-              {formatPriceBasisLabel(p.price, p.priceBasis, p.priceBasisUnit, p.measurementUnit)}
+
+          <div className="flex flex-wrap items-center gap-2 mt-1">
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-100 text-mango-800 border border-amber-200 text-xs font-extrabold">
+              <Package className="w-3 h-3" />
+              Pack Size: {packSize}
             </span>
-          </p>
+            <span className="text-xs text-gray-500 font-medium">
+              Price Per Pack:{' '}
+              <strong className="text-gray-800">{formatCurrency(pricePerPack)}</strong>
+            </span>
+          </div>
 
           {item.hasStockIssue && (
-            <span className="inline-block mt-1 text-[11px] font-bold text-amber-700">
-              ⚠️ {item.stockIssueReason} (Available: {p.stockQuantity} {p.measurementUnit})
-            </span>
+            <p className="mt-1.5 text-[11px] font-bold text-amber-700">
+              ⚠️ {item.stockIssueReason}
+            </p>
           )}
         </div>
       </div>
 
-      {/* Manual Quantity Controls & Subtotal */}
-      <div className="flex items-center justify-between sm:justify-end gap-6 w-full sm:w-auto pt-3 sm:pt-0 border-t sm:border-t-0 border-cream-100">
-        {/* Quantity Box with Manual Numeric Input */}
-        <div>
-          <div className="flex items-center gap-1.5 bg-cream-100 rounded-xl p-1 border border-cream-200">
+      {/* Controlled Pack Count Controls & Subtotal */}
+      <div className="flex items-center justify-between sm:justify-end gap-4 sm:gap-6 w-full sm:w-auto pt-3 sm:pt-0 border-t sm:border-t-0 border-cream-100">
+        {/* Controlled +/- Pack Buttons (No manual text/number input) */}
+        <div className="flex flex-col items-center">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1">
+            Packs
+          </span>
+          <div className="flex items-center gap-2 bg-cream-100 rounded-xl p-1 border border-cream-200">
             <button
-              onClick={handleDecrement}
-              disabled={loading || item.quantity <= minQty}
-              className="w-7 h-7 rounded-lg bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-40 transition shadow-2xs"
-              aria-label="Decrease quantity"
+              type="button"
+              onClick={() => updatePacks(item.cartItemKey, numberOfPacks - 1)}
+              disabled={loading || numberOfPacks <= 1}
+              className="w-8 h-8 rounded-lg bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-40 transition shadow-2xs"
+              aria-label={`Decrease packs for ${itemName} (${packSize})`}
             >
               <Minus className="w-3.5 h-3.5" />
             </button>
 
-            <div className="flex items-center justify-center px-1">
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={inputVal}
-                onChange={handleInputChange}
-                className="w-14 text-center font-mono font-bold text-xs bg-transparent border-none focus:outline-none focus:ring-0 text-gray-900"
-              />
-              <span className="text-[11px] font-bold text-gray-500 pr-1">{p.measurementUnit}</span>
-            </div>
+            <span
+              className="min-w-[32px] text-center font-mono font-black text-sm text-gray-900"
+              data-testid={`packs-${item.cartItemKey}`}
+            >
+              {numberOfPacks}
+            </span>
 
             <button
-              onClick={handleIncrement}
-              disabled={loading || item.quantity + increment > p.stockQuantity}
-              className="w-7 h-7 rounded-lg bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-40 transition shadow-2xs"
-              aria-label="Increase quantity"
+              type="button"
+              onClick={() => updatePacks(item.cartItemKey, numberOfPacks + 1)}
+              disabled={loading}
+              className="w-8 h-8 rounded-lg bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-40 transition shadow-2xs"
+              aria-label={`Increase packs for ${itemName} (${packSize})`}
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
           </div>
-          {rowError && <p className="text-[10px] text-red-600 text-center mt-0.5">{rowError}</p>}
         </div>
 
         {/* Subtotal */}
         <div className="text-right min-w-[90px]">
-          <p className="text-xs text-gray-400">Subtotal</p>
+          <p className="text-xs text-gray-400">
+            {numberOfPacks} × {packSize}
+          </p>
           <p className="text-base font-black text-gray-900">{formatCurrency(item.subtotal)}</p>
         </div>
 
         {/* Remove button */}
         <button
-          onClick={() => removeItem(p._id)}
+          type="button"
+          onClick={() => removeItem(item.cartItemKey)}
           className="p-2 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-xl transition"
           title="Remove item"
-          aria-label="Remove item"
+          aria-label={`Remove ${itemName} (${packSize})`}
         >
           <Trash2 className="w-4 h-4" />
         </button>
@@ -167,38 +128,58 @@ const CartItemRow = ({ item, updateQuantity, removeItem, loading }) => {
 };
 
 export const CartPage = () => {
-  const { cart, grandTotal, hasIssues, issues, updateQuantity, removeItem, clearCart, loading } =
-    useCart();
-  const { isAuthenticated } = useAuth();
+  const {
+    cart,
+    itemCount,
+    grandTotal,
+    hasIssues,
+    issues,
+    updatePacks,
+    removeItem,
+    clearCart,
+    refreshCart,
+    loading
+  } = useCart();
   const navigate = useNavigate();
 
-  if (!isAuthenticated) {
-    return (
-      <div className="max-w-md mx-auto px-4 py-16 text-center">
-        <div className="w-16 h-16 bg-mango-100 text-mango-700 rounded-full flex items-center justify-center mx-auto mb-4">
-          <ShoppingBag className="w-8 h-8" />
-        </div>
-        <h2 className="text-2xl font-display font-bold text-gray-900 mb-2">Please Log In</h2>
-        <p className="text-sm text-gray-600 mb-6">
-          Log in with your phone or email to access your saved cart and place WhatsApp orders.
-        </p>
-        <div className="space-y-3">
-          <Link
-            to="/login"
-            className="block w-full py-3 px-4 bg-mango-600 hover:bg-mango-700 text-white font-bold rounded-2xl shadow transition"
-          >
-            Log In
-          </Link>
-          <Link
-            to="/register"
-            className="block w-full py-3 px-4 bg-white hover:bg-cream-100 text-gray-700 font-bold rounded-2xl border border-cream-200 transition"
-          >
-            Create New Account
-          </Link>
-        </div>
-      </div>
-    );
-  }
+  // Sync live prices, pack options, and stock from MongoDB when visiting cart
+  useEffect(() => {
+    refreshCart();
+  }, [refreshCart]);
+
+  const combinedIssues = Array.from(
+    new Set([
+      ...(Array.isArray(issues) ? issues : []),
+      ...(() => {
+        const errs = [];
+        if (cart.items.length === 0) return errs;
+        let expectedGrandTotal = 0;
+        for (const item of cart.items) {
+          const packs = item.numberOfPacks ?? item.packs;
+          const price = item.pricePerPack ?? item.packPrice;
+          const expectedSub = Math.round(Number(price || 0) * Number(packs || 0) * 100) / 100;
+
+          if (!item.packSizeId || !item.packSize) {
+            errs.push(`${item.productName || 'Product'}: Missing valid pack size option.`);
+          } else if (!Number.isInteger(packs) || packs < 1) {
+            errs.push(`${item.productName || 'Product'} (${item.packSize}): Pack count must be a positive whole number.`);
+          } else if (!Number.isFinite(price) || price <= 0) {
+            errs.push(`${item.productName || 'Product'} (${item.packSize}): Pack price is unavailable.`);
+          } else if (Math.abs(Number(item.subtotal ?? 0) - expectedSub) >= 0.01) {
+            errs.push(`${item.productName || 'Product'} (${item.packSize}): Subtotal verification failed.`);
+          }
+          expectedGrandTotal += expectedSub;
+        }
+        const roundedExpected = Math.round(expectedGrandTotal * 100) / 100;
+        if (!Number.isFinite(grandTotal) || grandTotal <= 0 || Math.abs(grandTotal - roundedExpected) >= 0.01) {
+          errs.push('Cart grand total verification failed. Please refresh your cart.');
+        }
+        return errs;
+      })()
+    ])
+  );
+  const canProceedToOrder =
+    cart.items.length > 0 && !hasIssues && combinedIssues.length === 0 && !loading;
 
   if (cart.items.length === 0) {
     return (
@@ -208,14 +189,14 @@ export const CartPage = () => {
         </div>
         <h2 className="text-2xl font-display font-bold text-gray-900 mb-2">Your Cart is Empty</h2>
         <p className="text-sm text-gray-500 mb-6">
-          Explore our handcrafted South Indian pickles and add your favorites!
+          Your cart is empty. Add some delicious pickles to continue.
         </p>
         <Link
           to="/"
-          className="inline-flex items-center gap-2 px-6 py-3 bg-olive-800 hover:bg-olive-900 text-white font-bold rounded-2xl transition shadow-sm"
+          className="inline-flex items-center gap-2 px-6 py-3 bg-mango-600 hover:bg-mango-700 text-white font-bold rounded-2xl transition shadow-sm"
         >
           <ChevronLeft className="w-4 h-4" />
-          <span>Explore Marketplace</span>
+          <span>Continue Shopping</span>
         </Link>
       </div>
     );
@@ -230,24 +211,28 @@ export const CartPage = () => {
             Shopping Cart
           </h1>
           <p className="text-xs sm:text-sm text-gray-500 mt-1">
-            Review your selected pickles, enter decimal quantities, and verify live subtotals before checkout.
+            Review your selected pack sizes, adjust pack counts, and order directly via WhatsApp.
           </p>
         </div>
         <button
+          type="button"
           onClick={clearCart}
-          className="text-xs text-red-600 hover:text-red-700 hover:underline font-medium"
+          className="text-xs text-red-600 hover:text-red-700 hover:underline font-medium shrink-0 ml-4"
         >
           Clear Cart
         </button>
       </div>
 
-      {/* Stock warning alert */}
-      {hasIssues && (
-        <div className="mb-6 bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3">
+      {/* Stock / Availability / Pack Verification Alert */}
+      {(hasIssues || combinedIssues.length > 0) && (
+        <div
+          role="alert"
+          className="mb-6 bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3"
+        >
           <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
           <div className="text-xs text-amber-800 space-y-1">
-            <strong className="font-bold">Cart Stock Updates:</strong>
-            {issues.map((msg, i) => (
+            <strong className="font-bold">Cart Updates Required Before Ordering:</strong>
+            {combinedIssues.map((msg, i) => (
               <p key={i}>{msg}</p>
             ))}
           </div>
@@ -258,25 +243,32 @@ export const CartPage = () => {
       <div className="space-y-4 mb-8">
         {cart.items.map((item) => (
           <CartItemRow
-            key={item.product._id}
+            key={item.cartItemKey}
             item={item}
-            updateQuantity={updateQuantity}
+            updatePacks={updatePacks}
             removeItem={removeItem}
             loading={loading}
           />
         ))}
       </div>
 
-      {/* Cart Summary Card */}
-      <div className="bg-white rounded-3xl border border-cream-200 p-6 shadow-sm">
+      {/* Highlighted Cart Total & Order via WhatsApp Card */}
+      <div className="bg-white rounded-3xl border-2 border-emerald-200 p-6 shadow-md">
         <div className="flex items-center justify-between py-2 text-sm text-gray-600">
-          <span>Items Selected:</span>
-          <span className="font-bold text-gray-900">{cart.items.length} items</span>
+          <span>Total Packs in Cart:</span>
+          <span className="font-bold text-gray-900">
+            {itemCount} {itemCount === 1 ? 'pack' : 'packs'} ({cart.items.length}{' '}
+            {cart.items.length === 1 ? 'selection' : 'selections'})
+          </span>
         </div>
 
-        <div className="flex items-center justify-between py-3 border-t border-cream-200 text-lg">
-          <span className="font-display font-bold text-gray-900">Items Subtotal:</span>
-          <span className="text-2xl font-black text-olive-800">{formatCurrency(grandTotal)}</span>
+        <div className="flex items-center justify-between py-3 border-t border-cream-200">
+          <span className="font-display font-black text-gray-900 text-lg sm:text-xl">
+            Grand Total:
+          </span>
+          <span className="text-2xl sm:text-3xl font-black text-emerald-700">
+            {formatCurrency(grandTotal)}
+          </span>
         </div>
 
         {/* Delivery Logistics Policy Note */}
@@ -287,12 +279,12 @@ export const CartPage = () => {
               Free Delivery inside Tanuku Circle
             </p>
             <p className="text-[11px] text-gray-500 mt-0.5">
-              Orders outside Tanuku Circle are charged at ₹10 per km actual road distance from the boundary. Exact delivery charges are calculated at order review.
+              Orders outside Tanuku Circle are charged at ₹10 per km road distance from the boundary (calculated automatically if you share GPS at checkout, or confirmed on WhatsApp).
             </p>
           </div>
         </div>
 
-        <div className="mt-6 flex flex-col sm:flex-row items-center gap-3">
+        <div className="mt-6 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
           <Link
             to="/"
             className="w-full sm:w-auto px-6 py-3.5 rounded-2xl bg-cream-100 hover:bg-cream-200 text-gray-700 font-bold text-sm text-center transition"
@@ -301,18 +293,20 @@ export const CartPage = () => {
           </Link>
 
           <button
+            type="button"
             onClick={() => navigate('/checkout')}
-            disabled={cart.items.length === 0 || hasIssues}
-            className="w-full sm:flex-1 flex items-center justify-center gap-2 py-3.5 px-6 rounded-2xl bg-gradient-to-r from-mango-500 to-mango-600 hover:from-mango-600 hover:to-mango-700 disabled:opacity-50 text-white font-bold text-sm shadow hover:shadow-md transition"
+            disabled={!canProceedToOrder}
+            className="w-full sm:flex-1 flex items-center justify-center gap-2.5 py-4 px-6 rounded-2xl bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-sm sm:text-base shadow-lg hover:shadow-emerald-500/25 transition active:scale-[0.99]"
           >
-            <span>Proceed to Order Review</span>
+            <MessageCircle className="w-5 h-5 fill-white/20" />
+            <span>Proceed to Order • {formatCurrency(grandTotal)}</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
 
-        {hasIssues && (
+        {(hasIssues || combinedIssues.length > 0) && (
           <p className="text-xs text-red-600 font-medium text-center mt-3">
-            Please resolve the out-of-stock or excessive quantities above to proceed.
+            Please resolve or remove unavailable or invalid items above before proceeding to order.
           </p>
         )}
       </div>

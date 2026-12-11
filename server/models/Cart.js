@@ -7,6 +7,21 @@ const cartItemSchema = new mongoose.Schema(
       ref: 'Product',
       required: true
     },
+    packSizeId: {
+      type: String,
+      default: 'default',
+      trim: true
+    },
+    packSize: {
+      type: String,
+      default: '',
+      trim: true
+    },
+    numberOfPacks: {
+      type: Number,
+      min: [1, 'Number of packs must be at least 1'],
+      default: 1
+    },
     quantity: {
       type: Number,
       required: true,

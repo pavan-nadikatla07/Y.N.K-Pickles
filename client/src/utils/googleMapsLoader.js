@@ -16,7 +16,7 @@ export const isGoogleMapsConfigured = () => {
 /**
  * Dynamically load Google Maps script with Places library
  */
-export const loadGoogleMapsScript = () => {
+export const loadGoogleMapsScript = (timeoutMs = 5000) => {
   if (typeof window === 'undefined') return Promise.reject(new Error('Window unavailable'));
 
   if (window.google && window.google.maps) {
@@ -39,9 +39,7 @@ export const loadGoogleMapsScript = () => {
   googleMapsPromise = new Promise((resolve, reject) => {
     const existingScript = document.getElementById('google-maps-script');
     if (existingScript) {
-      existingScript.addEventListener('load', () => resolve(window.google.maps));
-      existingScript.addEventListener('error', (err) => reject(err));
-      return;
+      existingScript.remove();
     }
 
     const script = document.createElement('script');
@@ -52,15 +50,34 @@ export const loadGoogleMapsScript = () => {
     script.async = true;
     script.defer = true;
 
+    let settled = false;
+    const timerId = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      googleMapsPromise = null;
+      script.remove();
+      reject(new Error('Timed out while loading Google Maps script.'));
+    }, timeoutMs);
+
     script.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timerId);
       if (window.google && window.google.maps) {
         resolve(window.google.maps);
       } else {
+        googleMapsPromise = null;
+        script.remove();
         reject(new Error('Google Maps script loaded but window.google.maps is undefined.'));
       }
     };
 
     script.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timerId);
+      googleMapsPromise = null;
+      script.remove();
       reject(new Error('Failed to load Google Maps script. Check network connection or API Key.'));
     };
 
@@ -76,6 +93,18 @@ export const loadGoogleMapsScript = () => {
 export const reverseGeocodeCoordinates = async (latitude, longitude) => {
   if (latitude === null || longitude === null || isNaN(latitude) || isNaN(longitude)) {
     throw new Error('Valid latitude and longitude are required.');
+  }
+
+  // Load Google Maps SDK automatically when an API key is configured
+  if (
+    isGoogleMapsConfigured() &&
+    !(window.google && window.google.maps && window.google.maps.Geocoder)
+  ) {
+    try {
+      await loadGoogleMapsScript();
+    } catch (loadErr) {
+      console.warn('[Google Maps script load failed, falling back]:', loadErr.message);
+    }
   }
 
   // If Google Maps is available, use Google Geocoder

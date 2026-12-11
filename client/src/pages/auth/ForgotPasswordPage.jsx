@@ -1,13 +1,17 @@
 import React, { useState, useEffect } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../../services/api.js';
 import { useToast } from '../../context/ToastContext.jsx';
 import { Mail, KeyRound, Lock, ArrowRight, ShieldCheck, ChevronLeft, RefreshCw, CheckCircle2 } from 'lucide-react';
 
 export const ForgotPasswordPage = () => {
   const [searchParams] = useSearchParams();
-  const initialRole = searchParams.get('role') === 'admin' ? 'admin' : 'customer';
-  const isAdmin = initialRole === 'admin';
+  const location = useLocation();
+  const isAdminRecovery =
+    location.pathname.startsWith('/admin/forgot-password') || searchParams.get('role') === 'admin';
+
+  const initialRole = 'admin';
+  const isAdmin = true;
 
   const { success, error } = useToast();
   const navigate = useNavigate();
@@ -31,6 +35,11 @@ export const ForgotPasswordPage = () => {
     }
     return () => clearTimeout(timer);
   }, [resendCooldown]);
+
+  // Password recovery is exclusively for Admin accounts; redirect any non-admin visit to storefront
+  if (!isAdminRecovery) {
+    return <Navigate to="/" replace />;
+  }
 
   // Step 1: Request OTP
   const handleRequestOtp = async (e) => {

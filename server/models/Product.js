@@ -1,5 +1,22 @@
 import mongoose from 'mongoose';
 
+const purchaseOptionSchema = new mongoose.Schema(
+  {
+    label: {
+      type: String,
+      required: [true, 'Pack quantity label is required'],
+      trim: true,
+      maxlength: [60, 'Pack label cannot exceed 60 characters']
+    },
+    price: {
+      type: Number,
+      required: [true, 'Pack price is required'],
+      min: [0.01, 'Pack price must be greater than 0']
+    }
+  },
+  { _id: true }
+);
+
 const productSchema = new mongoose.Schema(
   {
     name: {
@@ -47,6 +64,10 @@ const productSchema = new mongoose.Schema(
       type: String,
       trim: true,
       default: '1kg'
+    },
+    availableQuantities: {
+      type: [purchaseOptionSchema],
+      default: []
     },
     stockQuantity: {
       type: Number,

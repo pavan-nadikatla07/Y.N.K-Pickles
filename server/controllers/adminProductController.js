@@ -3,6 +3,84 @@ import fs from 'fs';
 import path from 'path';
 
 /**
+ * Parses and validates predefined purchase quantity options from JSON or array payload
+ */
+const parseAvailableQuantities = (raw) => {
+  if (raw === undefined || raw === null || raw === '') {
+    return { provided: false, options: [] };
+  }
+
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {
+        provided: true,
+        error: 'Invalid format for Available Purchase Quantities.'
+      };
+    }
+  }
+
+  if (!Array.isArray(parsed)) {
+    return {
+      provided: true,
+      error: 'Available Purchase Quantities must be a list of pack options.'
+    };
+  }
+
+  const options = [];
+  const seenLabels = new Set();
+
+  for (let i = 0; i < parsed.length; i++) {
+    const entry = parsed[i];
+    if (!entry || typeof entry !== 'object') {
+      return {
+        provided: true,
+        error: `Pack option #${i + 1} is invalid.`
+      };
+    }
+
+    const label = String(entry.label || '').trim();
+    const price = parseFloat(entry.price);
+
+    if (!label) {
+      return {
+        provided: true,
+        error: `Pack option #${i + 1} requires a quantity label (e.g. 250 g, 500 g, 1 kg).`
+      };
+    }
+
+    if (isNaN(price) || price <= 0) {
+      return {
+        provided: true,
+        error: `Pack option "${label}" must have a valid price greater than 0.`
+      };
+    }
+
+    const normalizedKey = label.toLowerCase();
+    if (seenLabels.has(normalizedKey)) {
+      return {
+        provided: true,
+        error: `Duplicate pack quantity "${label}" is not allowed.`
+      };
+    }
+    seenLabels.add(normalizedKey);
+
+    const opt = {
+      label,
+      price: Math.round(price * 100) / 100
+    };
+    if (entry._id && /^[0-9a-fA-F]{24}$/.test(String(entry._id))) {
+      opt._id = entry._id;
+    }
+    options.push(opt);
+  }
+
+  return { provided: true, options };
+};
+
+/**
  * Utility to generate slug from name
  */
 const generateSlug = (name) => {
@@ -121,6 +199,7 @@ export const createProduct = async (req, res, next) => {
       price,
       priceBasis,
       priceBasisUnit,
+      availableQuantities,
       stockQuantity,
       minPurchaseQty,
       purchaseIncrement,
@@ -138,7 +217,22 @@ export const createProduct = async (req, res, next) => {
       });
     }
 
-    const parsedPrice = parseFloat(price);
+    const parsedOptions = parseAvailableQuantities(availableQuantities);
+    if (parsedOptions.error) {
+      return res.status(400).json({ success: false, message: parsedOptions.error });
+    }
+
+    if (parsedOptions.provided && parsedOptions.options.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one predefined purchase quantity option is required.'
+      });
+    }
+
+    let parsedPrice = parseFloat(price);
+    if ((isNaN(parsedPrice) || parsedPrice <= 0) && parsedOptions.options.length > 0) {
+      parsedPrice = parsedOptions.options[0].price;
+    }
     if (isNaN(parsedPrice) || parsedPrice < 0) {
       return res.status(400).json({
         success: false,
@@ -184,6 +278,15 @@ export const createProduct = async (req, res, next) => {
       slug = `${baseSlug}-${counter++}`;
     }
 
+    const defaultBasisUnit =
+      parsedOptions.options.length > 0
+        ? parsedOptions.options[0].label
+        : measurementUnit === 'kg'
+        ? '1kg'
+        : measurementUnit === 'g'
+        ? '100g'
+        : 'piece';
+
     const product = new Product({
       name: name.trim(),
       slug,
@@ -192,7 +295,8 @@ export const createProduct = async (req, res, next) => {
       measurementUnit,
       price: parsedPrice,
       priceBasis: parsedBasis,
-      priceBasisUnit: priceBasisUnit || (measurementUnit === 'kg' ? '1kg' : measurementUnit === 'g' ? '100g' : 'piece'),
+      priceBasisUnit: priceBasisUnit || defaultBasisUnit,
+      availableQuantities: parsedOptions.options,
       stockQuantity: parsedStock,
       isStockAvailable: parsedStock > 0,
       minPurchaseQty: parseFloat(minPurchaseQty) || 1,
@@ -234,11 +338,23 @@ export const updateProduct = async (req, res, next) => {
       price,
       priceBasis,
       priceBasisUnit,
+      availableQuantities,
       stockQuantity,
       minPurchaseQty,
       purchaseIncrement,
       isActive
     } = req.body;
+
+    const parsedOptions = parseAvailableQuantities(availableQuantities);
+    if (parsedOptions.error) {
+      return res.status(400).json({ success: false, message: parsedOptions.error });
+    }
+    if (parsedOptions.provided && parsedOptions.options.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one predefined purchase quantity option is required.'
+      });
+    }
 
     if (name && name.trim()) {
       product.name = name.trim();
@@ -283,6 +399,15 @@ export const updateProduct = async (req, res, next) => {
 
     if (priceBasisUnit && typeof priceBasisUnit === 'string' && priceBasisUnit.trim()) {
       product.priceBasisUnit = priceBasisUnit.trim();
+    }
+
+    if (parsedOptions.provided) {
+      product.availableQuantities = parsedOptions.options;
+      if (price === undefined || price === null || price === '') {
+        product.price = parsedOptions.options[0].price;
+        product.priceBasis = 1;
+        product.priceBasisUnit = parsedOptions.options[0].label;
+      }
     }
 
     if (stockQuantity !== undefined && stockQuantity !== null && stockQuantity !== '') {
@@ -376,6 +501,13 @@ export const updateProductPrice = async (req, res, next) => {
 
     if (priceBasisUnit && typeof priceBasisUnit === 'string' && priceBasisUnit.trim()) {
       product.priceBasisUnit = priceBasisUnit.trim();
+    }
+
+    if (Array.isArray(product.availableQuantities) && product.availableQuantities.length === 1) {
+      product.availableQuantities[0].price = parsedPrice;
+      if (priceBasisUnit && typeof priceBasisUnit === 'string' && priceBasisUnit.trim()) {
+        product.availableQuantities[0].label = priceBasisUnit.trim();
+      }
     }
 
     await product.save();

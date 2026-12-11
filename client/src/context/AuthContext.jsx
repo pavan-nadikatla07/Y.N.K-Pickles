@@ -35,27 +35,6 @@ export const AuthProvider = ({ children }) => {
     throw new Error(data.message || 'Login failed');
   };
 
-  const register = async (nameOrPayload, phone, password, confirmPassword, extra = {}) => {
-    let payload = {};
-    if (typeof nameOrPayload === 'object' && nameOrPayload !== null) {
-      payload = nameOrPayload;
-    } else {
-      payload = {
-        name: nameOrPayload,
-        phone,
-        password,
-        confirmPassword,
-        ...extra
-      };
-    }
-    const data = await api.register(payload);
-    if (data.success && data.user) {
-      setUser(data.user);
-      return data.user;
-    }
-    throw new Error(data.message || 'Registration failed');
-  };
-
   const logout = async () => {
     try {
       await api.logout();
@@ -73,7 +52,6 @@ export const AuthProvider = ({ children }) => {
     isAdmin: user?.role === 'admin',
     isCustomer: user?.role === 'customer',
     login,
-    register,
     logout,
     refreshUser: checkAuth
   };

@@ -37,26 +37,26 @@ async function request(endpoint, options = {}) {
 }
 
 export const api = {
-  // Authentication
-  register: (userData) => request('/auth/register', { method: 'POST', body: userData }),
+  // Admin Authentication & Account Management
   login: (credentials) => request('/auth/login', { method: 'POST', body: credentials }),
   logout: () => request('/auth/logout', { method: 'POST' }),
   getMe: () => request('/auth/me'),
 
-  // Customer & Admin Profile & Password Management
+  // Admin Profile & Password Management
   updateProfile: (profileData) => request('/auth/profile', { method: 'PATCH', body: profileData }),
   requestEmailChangeOtp: (newEmail) => request('/auth/profile/email-otp', { method: 'POST', body: { newEmail } }),
   requestPasswordChangeOtp: () => request('/auth/password/otp', { method: 'POST' }),
   changePassword: (data) => request('/auth/password/change', { method: 'POST', body: data }),
 
-  // Password Recovery
+  // Admin Password Recovery
   forgotPassword: (data) => request('/auth/forgot-password', { method: 'POST', body: data }),
   verifyResetOtp: (data) => request('/auth/verify-reset-otp', { method: 'POST', body: data }),
   resetPassword: (data) => request('/auth/reset-password', { method: 'POST', body: data }),
 
-  // Customer Products
+  // Public Guest Storefront Products & Authoritative Cart Validation
   getProducts: (params = '') => request(`/products${params}`),
   getProductById: (id) => request(`/products/${id}`),
+  validateGuestCart: (items) => request('/products/validate-cart', { method: 'POST', body: { items } }),
 
   // Public Settings
   getWhatsAppNumber: () => request('/settings/whatsapp'),
@@ -64,13 +64,6 @@ export const api = {
   // Logistics & Delivery Pricing
   getLogisticsQuote: (latitude, longitude, address = '') =>
     request('/logistics/quote', { method: 'POST', body: { latitude, longitude, address } }),
-
-  // Customer Cart
-  getCart: () => request('/cart'),
-  addToCart: (productId, quantity) => request('/cart', { method: 'POST', body: { productId, quantity } }),
-  updateCartItem: (productId, quantity) => request('/cart/item', { method: 'PUT', body: { productId, quantity } }),
-  removeCartItem: (productId) => request(`/cart/items/${productId}`, { method: 'DELETE' }),
-  clearCart: () => request('/cart', { method: 'DELETE' }),
 
   // Admin APIs (Protected by backend session & admin role)
   getAdminStats: () => request('/admin/stats'),

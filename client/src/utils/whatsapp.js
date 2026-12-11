@@ -1,7 +1,8 @@
-import { formatCurrency, formatUnit, formatPriceBasisLabel } from './pricing.js';
+import { formatCurrency } from './pricing.js';
 
 /**
- * Builds standard pre-filled order message according to YNK Pickles specifications
+ * Builds standard pre-filled WhatsApp order message for Y.N.K Pickles,
+ * listing every (productId, packSizeId) entry separately without merging.
  */
 export const buildWhatsAppOrderMessage = ({
   customer,
@@ -14,31 +15,46 @@ export const buildWhatsAppOrderMessage = ({
   locationLink = '',
   deliveryNotes = ''
 }) => {
-  const customerName = customer?.name || 'Valued Customer';
-  const customerPhone = customer?.phone || '';
+  const customerName = customer?.name?.trim() || 'Valued Customer';
+  const customerPhone = customer?.phone?.trim() || '';
+  const cleanAddress = deliveryAddress ? deliveryAddress.trim() : '';
 
-  const header = `Hello YNK Pickles! I would like to place an order.\n\nCUSTOMER DETAILS\nName: ${customerName}\nPhone: ${customerPhone}\n`;
+  const headerLines = [
+    'Y.N.K PICKLES – NEW ORDER',
+    '',
+    `Customer: ${customerName}`,
+    `Phone: ${customerPhone}`
+  ];
 
-  let addressSection = '';
-  if (deliveryAddress && deliveryAddress.trim()) {
-    addressSection = `Delivery Address: ${deliveryAddress.trim()}\n`;
+  if (cleanAddress) {
+    headerLines.push(`Address: ${cleanAddress}`);
   }
 
-  const itemsList = items
+  const itemsList = (items || [])
     .map((item, index) => {
-      const p = item.product;
-      const basisLabel = formatPriceBasisLabel(
-        p.price,
-        p.priceBasis,
-        p.priceBasisUnit,
-        p.measurementUnit
-      );
-      const qtyLabel = formatUnit(item.quantity, p.measurementUnit);
-      const subtotalLabel = formatCurrency(item.subtotal);
+      const name = item.productName || item.product?.name || 'Pickle Item';
+      const packSize = item.packSize || item.packLabel || item.product?.priceBasisUnit || '';
+      const numberOfPacks = Number(item.numberOfPacks ?? item.packs ?? item.quantity ?? 1);
+      const pricePerPack =
+        item.pricePerPack !== undefined
+          ? Number(item.pricePerPack)
+          : item.packPrice !== undefined
+          ? Number(item.packPrice)
+          : Number(item.product?.price || 0);
+      const itemSubtotal =
+        item.subtotal !== undefined
+          ? Number(item.subtotal)
+          : Math.round(pricePerPack * numberOfPacks * 100) / 100;
 
-      return `${index + 1}. ${p.name}\n   Quantity: ${qtyLabel}\n   Price: ${basisLabel}\n   Subtotal: ${subtotalLabel}\n`;
+      return [
+        `${index + 1}. ${name}`,
+        `   Pack Size: ${packSize}`,
+        `   Number of Packs: ${numberOfPacks}`,
+        `   Price Per Pack: ${formatCurrency(pricePerPack)}`,
+        `   Subtotal: ${formatCurrency(itemSubtotal)}`
+      ].join('\n');
     })
-    .join('\n');
+    .join('\n\n');
 
   let totalSection = '';
   if (logistics) {
@@ -50,7 +66,7 @@ export const buildWhatsAppOrderMessage = ({
 
     let logisticsLine = '';
     if (logistics.isInside) {
-      logisticsLine = `Delivery / Logistics: FREE DELIVERY (Inside Tanuku Circle)`;
+      logisticsLine = 'Delivery / Logistics: FREE DELIVERY (Inside Tanuku Circle)';
     } else {
       const dist = logistics.distanceKm ?? 0;
       const rate = logistics.ratePerKm ?? 10;
@@ -58,9 +74,14 @@ export const buildWhatsAppOrderMessage = ({
       logisticsLine = `Delivery / Logistics: ${formatCurrency(charge)} (${dist} km road distance outside Tanuku Circle @ ₹${rate}/km)`;
     }
 
-    totalSection = `\nPRICE BREAKDOWN\nItems Subtotal: ${formatCurrency(itemsSubtotalVal)}\n${logisticsLine}\nFINAL TOTAL: ${formatCurrency(computedFinalTotal)}\nTOTAL: ${formatCurrency(computedFinalTotal)}\n`;
+    totalSection = [
+      '',
+      `Items Subtotal: ${formatCurrency(itemsSubtotalVal)}`,
+      logisticsLine,
+      `Grand Total: ${formatCurrency(computedFinalTotal)}`
+    ].join('\n');
   } else {
-    totalSection = `\nTOTAL: ${formatCurrency(grandTotal)}\n`;
+    totalSection = `\nGrand Total: ${formatCurrency(grandTotal)}`;
   }
 
   let locationSection = '';
@@ -69,17 +90,15 @@ export const buildWhatsAppOrderMessage = ({
     typeof locationLink === 'string' &&
     locationLink.startsWith('https://www.google.com/maps')
   ) {
-    locationSection = `\nCUSTOMER LOCATION:\n${locationLink}\n`;
+    locationSection = `\nLocation Map: ${locationLink}`;
   }
 
   let notesSection = '';
   if (deliveryNotes && deliveryNotes.trim()) {
-    notesSection = `\nDelivery Notes: ${deliveryNotes.trim()}\n`;
+    notesSection = `\nNotes: ${deliveryNotes.trim()}`;
   }
 
-  const footer = `\nPlease confirm the availability and delivery details for my order.\n\nThank you!`;
-
-  return `${header}${addressSection}\nORDER ITEMS\n${itemsList}${totalSection}${locationSection}${notesSection}${footer}`;
+  return `${headerLines.join('\n')}\n\nOrder Details:\n${itemsList}\n${totalSection}${locationSection}${notesSection}\n\nPlease confirm availability and delivery details. Thank you!`;
 };
 
 /**

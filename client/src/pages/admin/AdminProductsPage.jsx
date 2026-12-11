@@ -386,29 +386,46 @@ export const AdminProductsPage = () => {
                         </span>
                       </td>
 
-                      {/* Price & Basis (Clickable Quick Edit Trigger) */}
+                      {/* Price & Pack Options (Clickable Quick Edit Trigger) */}
                       <td className="py-3.5 px-4">
-                        <button
-                          onClick={() => openPriceModal(product)}
-                          className="flex items-center gap-2 group/price text-left p-1.5 -ml-1.5 rounded-xl hover:bg-amber-100/60 transition"
-                          title="Click to edit price directly"
-                        >
-                          <div>
-                            <span className="font-black text-stone-900 text-sm group-hover/price:text-amber-800 block">
-                              {formatCurrency(product.price)}
-                            </span>
-                            <span className="text-[11px] text-stone-500 font-medium block">
-                              per{' '}
-                              {product.priceBasisUnit ||
-                                (product.priceBasis > 1
-                                  ? `${product.priceBasis} ${product.measurementUnit}`
-                                  : product.measurementUnit)}
-                            </span>
+                        {Array.isArray(product.availableQuantities) &&
+                        product.availableQuantities.length > 0 ? (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap gap-1">
+                              {product.availableQuantities.map((opt, idx) => (
+                                <span
+                                  key={opt._id || idx}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-bold text-stone-800"
+                                >
+                                  <span>{opt.label}:</span>
+                                  <span className="text-amber-800">{formatCurrency(opt.price)}</span>
+                                </span>
+                              ))}
+                            </div>
                           </div>
-                          <span className="opacity-0 group-hover/price:opacity-100 p-1 rounded-md bg-amber-500 text-white transition text-[10px] font-bold">
-                            <DollarSign className="w-3 h-3" />
-                          </span>
-                        </button>
+                        ) : (
+                          <button
+                            onClick={() => openPriceModal(product)}
+                            className="flex items-center gap-2 group/price text-left p-1.5 -ml-1.5 rounded-xl hover:bg-amber-100/60 transition"
+                            title="Click to edit price directly"
+                          >
+                            <div>
+                              <span className="font-black text-stone-900 text-sm group-hover/price:text-amber-800 block">
+                                {formatCurrency(product.price)}
+                              </span>
+                              <span className="text-[11px] text-stone-500 font-medium block">
+                                per{' '}
+                                {product.priceBasisUnit ||
+                                  (product.priceBasis > 1
+                                    ? `${product.priceBasis} ${product.measurementUnit}`
+                                    : product.measurementUnit)}
+                              </span>
+                            </div>
+                            <span className="opacity-0 group-hover/price:opacity-100 p-1 rounded-md bg-amber-500 text-white transition text-[10px] font-bold">
+                              <DollarSign className="w-3 h-3" />
+                            </span>
+                          </button>
+                        )}
                       </td>
 
                       {/* Available Stock */}

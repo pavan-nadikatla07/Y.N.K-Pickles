@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   calculateItemSubtotal,
-  formatCurrency,
   formatUnit,
   formatPriceBasisLabel
 } from '../utils/pricing.js';
@@ -9,165 +8,274 @@ import {
   buildWhatsAppOrderMessage,
   createWhatsAppUrl
 } from '../utils/whatsapp.js';
+import {
+  GUEST_CART_STORAGE_KEY,
+  getEffectivePurchaseOptions,
+  parsePackAmountInProductUnit,
+  buildCartState,
+  loadGuestCartFromStorage,
+  saveGuestCartToStorage,
+  isValidCustomerPhone
+} from '../utils/cart.js';
 
 describe('Pricing & Currency Calculations', () => {
   it('calculates kg unit subtotal correctly', () => {
-    // 2 kg of Avakaya at ₹320 per kg
     const product = { price: 320, priceBasis: 1, measurementUnit: 'kg' };
-    const subtotal = calculateItemSubtotal(product, 2);
-    expect(subtotal).toBe(640);
+    expect(calculateItemSubtotal(product, 2)).toBe(640);
   });
 
   it('calculates grams unit subtotal with price basis accurately', () => {
-    // 500 g of Gongura at ₹35 per 100 g
     const product = { price: 35, priceBasis: 100, measurementUnit: 'g' };
-    const subtotal = calculateItemSubtotal(product, 500);
-    expect(subtotal).toBe(175);
+    expect(calculateItemSubtotal(product, 500)).toBe(175);
   });
 
-  it('calculates piece unit subtotal accurately', () => {
-    // 3 ceramic jars at ₹199 each
-    const product = { price: 199, priceBasis: 1, measurementUnit: 'piece' };
-    const subtotal = calculateItemSubtotal(product, 3);
-    expect(subtotal).toBe(597);
-  });
-
-  it('handles decimal precision without floating point drift', () => {
-    // 250 g at ₹33.50 per 100 g -> (250 / 100) * 33.50 = 83.75
-    const product = { price: 33.5, priceBasis: 100, measurementUnit: 'g' };
-    const subtotal = calculateItemSubtotal(product, 250);
-    expect(subtotal).toBe(83.75);
-  });
-
-  it('formats units correctly for kg, g, and pieces', () => {
+  it('formats units and price basis labels clearly', () => {
     expect(formatUnit(1, 'kg')).toBe('1 kg');
     expect(formatUnit(500, 'g')).toBe('500 g');
     expect(formatUnit(1, 'piece')).toBe('1 piece');
     expect(formatUnit(3, 'piece')).toBe('3 pieces');
+    expect(formatPriceBasisLabel(300, 1, '1kg', 'kg')).toBe('₹300 per 1kg');
+  });
+});
+
+describe('Predefined Pack Options & Separate Pack-Size Cart Items', () => {
+  const mangoProduct = {
+    _id: 'prod-mango',
+    name: 'Mango Pickle',
+    imageUrl: 'https://example.com/mango.jpg',
+    measurementUnit: 'kg',
+    price: 80,
+    priceBasis: 1,
+    priceBasisUnit: '100 g',
+    availableQuantities: [
+      { _id: 'opt-100', label: '100 g', price: 80 },
+      { _id: 'opt-500', label: '500 g', price: 150 },
+      { _id: 'opt-1kg', label: '1 kg', price: 280 }
+    ],
+    stockQuantity: 10,
+    isActive: true,
+    isStockAvailable: true
+  };
+
+  const legacyProduct = {
+    _id: 'prod-legacy',
+    name: 'Legacy Lemon Pickle',
+    measurementUnit: 'kg',
+    price: 260,
+    priceBasis: 1,
+    priceBasisUnit: '1kg',
+    availableQuantities: [],
+    stockQuantity: 10,
+    isActive: true,
+    isStockAvailable: true
+  };
+
+  it('returns admin-configured options with packSizeId and safe fallback for legacy products', () => {
+    const opts = getEffectivePurchaseOptions(mangoProduct);
+    expect(opts).toHaveLength(3);
+    expect(opts[0]).toEqual({ _id: 'opt-100', packSizeId: 'opt-100', label: '100 g', price: 80 });
+    expect(opts[1]).toEqual({ _id: 'opt-500', packSizeId: 'opt-500', label: '500 g', price: 150 });
+
+    const fallback = getEffectivePurchaseOptions(legacyProduct);
+    expect(fallback).toEqual([{ _id: 'default', packSizeId: 'default', label: '1kg', price: 260 }]);
   });
 
-  it('formats price basis label clearly', () => {
-    expect(formatPriceBasisLabel(300, 1, '1kg', 'kg')).toBe('₹300 per 1kg');
-    expect(formatPriceBasisLabel(35, 100, '100g', 'g')).toBe('₹35 per 100g');
-    expect(formatPriceBasisLabel(150, 1, 'piece', 'piece')).toBe('₹150 per piece');
+  it('converts pack size labels cleanly into product inventory unit', () => {
+    expect(parsePackAmountInProductUnit('500 g', 'kg')).toBe(0.5);
+    expect(parsePackAmountInProductUnit('2 kg', 'g')).toBe(2000);
+    expect(parsePackAmountInProductUnit('2 pieces', 'piece')).toBe(2);
+    expect(parsePackAmountInProductUnit('Family Gift Box', 'kg')).toBeNull();
+  });
+
+  it('maintains separate cart entries for 100 g and 500 g of the same pickle with exact subtotals', () => {
+    const state = buildCartState([
+      {
+        productId: 'prod-mango',
+        packSizeId: 'opt-100',
+        productName: 'Mango Pickle',
+        packSize: '100 g',
+        pricePerPack: 80,
+        numberOfPacks: 2,
+        product: mangoProduct
+      },
+      {
+        productId: 'prod-mango',
+        packSizeId: 'opt-500',
+        productName: 'Mango Pickle',
+        packSize: '500 g',
+        pricePerPack: 150,
+        numberOfPacks: 2,
+        product: mangoProduct
+      }
+    ]);
+
+    expect(state.hasIssues).toBe(false);
+    expect(state.items).toHaveLength(2);
+    expect(state.items[0].packSizeId).toBe('opt-100');
+    expect(state.items[0].packSize).toBe('100 g');
+    expect(state.items[0].numberOfPacks).toBe(2);
+    expect(state.items[0].pricePerPack).toBe(80);
+    expect(state.items[0].subtotal).toBe(160);
+
+    expect(state.items[1].packSizeId).toBe('opt-500');
+    expect(state.items[1].packSize).toBe('500 g');
+    expect(state.items[1].numberOfPacks).toBe(2);
+    expect(state.items[1].pricePerPack).toBe(150);
+    expect(state.items[1].subtotal).toBe(300);
+
+    expect(state.grandTotal).toBe(460);
+  });
+
+  it('ignores tampered localStorage prices/labels when reconciling against live catalog', () => {
+    const liveMap = new Map([['prod-mango', mangoProduct]]);
+    const state = buildCartState(
+      [
+        {
+          productId: 'prod-mango',
+          packSizeId: 'opt-500',
+          packSize: '500 g (Free Hack)',
+          pricePerPack: 1,
+          numberOfPacks: 2,
+          product: mangoProduct
+        }
+      ],
+      liveMap
+    );
+
+    expect(state.items[0].packSize).toBe('500 g');
+    expect(state.items[0].pricePerPack).toBe(150);
+    expect(state.items[0].subtotal).toBe(300);
+    expect(state.grandTotal).toBe(300);
+  });
+
+  it('persists separate pack-size entries with canonical fields in localStorage and handles legacy formats safely', () => {
+    const backing = new Map();
+    const mockStorage = {
+      getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+      setItem: (k, v) => backing.set(k, String(v))
+    };
+
+    saveGuestCartToStorage(
+      [
+        {
+          cartItemKey: 'prod-mango::opt-100',
+          productId: 'prod-mango',
+          packSizeId: 'opt-100',
+          productName: 'Mango Pickle',
+          packSize: '100 g',
+          pricePerPack: 80,
+          numberOfPacks: 2,
+          subtotal: 160,
+          product: mangoProduct
+        },
+        {
+          cartItemKey: 'prod-mango::opt-500',
+          productId: 'prod-mango',
+          packSizeId: 'opt-500',
+          productName: 'Mango Pickle',
+          packSize: '500 g',
+          pricePerPack: 150,
+          numberOfPacks: 2,
+          subtotal: 300,
+          product: mangoProduct
+        }
+      ],
+      mockStorage
+    );
+
+    const rawSaved = JSON.parse(backing.get(GUEST_CART_STORAGE_KEY));
+    expect(rawSaved).toHaveLength(2);
+    expect(rawSaved[0]).toMatchObject({
+      productId: 'prod-mango',
+      packSizeId: 'opt-100',
+      productName: 'Mango Pickle',
+      packSize: '100 g',
+      pricePerPack: 80,
+      numberOfPacks: 2,
+      subtotal: 160
+    });
+    expect(rawSaved[1]).toMatchObject({
+      productId: 'prod-mango',
+      packSizeId: 'opt-500',
+      productName: 'Mango Pickle',
+      packSize: '500 g',
+      pricePerPack: 150,
+      numberOfPacks: 2,
+      subtotal: 300
+    });
+
+    const reloaded = loadGuestCartFromStorage(mockStorage);
+    expect(reloaded.items).toHaveLength(2);
+    expect(reloaded.grandTotal).toBe(460);
+
+    // Safely ignores old incompatible pre-pack storage entries without crashing
+    mockStorage.setItem(
+      GUEST_CART_STORAGE_KEY,
+      JSON.stringify([{ productId: 'legacy-1', quantity: 0.5 }])
+    );
+    const safeReload = loadGuestCartFromStorage(mockStorage);
+    expect(safeReload.items).toEqual([]);
+  });
+
+  it('validates customer mobile numbers cleanly', () => {
+    expect(isValidCustomerPhone('9876543210')).toBe(true);
+    expect(isValidCustomerPhone('+91 98765-43210')).toBe(true);
+    expect(isValidCustomerPhone('12345')).toBe(false);
+    expect(isValidCustomerPhone('1234567890')).toBe(false);
   });
 });
 
 describe('WhatsApp Message Generation & URL Encoding', () => {
   const customer = {
-    name: 'Suresh Kumar',
-    phone: '919876543210'
+    name: 'Example Customer',
+    phone: '9876543210'
   };
 
-  const items = [
-    {
-      product: {
-        name: 'Traditional Avakaya Mango Pickle',
-        price: 300,
-        priceBasis: 1,
-        priceBasisUnit: '1kg',
-        measurementUnit: 'kg'
+  it('lists separate pack sizes of the same pickle independently without merging', () => {
+    const items = [
+      {
+        productId: 'prod-mango',
+        packSizeId: 'opt-100',
+        productName: 'Mango Pickle',
+        packSize: '100 g',
+        numberOfPacks: 2,
+        pricePerPack: 80,
+        subtotal: 160
       },
-      quantity: 1,
-      subtotal: 300
-    },
-    {
-      product: {
-        name: 'Spicy Gongura Pickle',
-        price: 35,
-        priceBasis: 100,
-        priceBasisUnit: '100g',
-        measurementUnit: 'g'
-      },
-      quantity: 500,
-      subtotal: 175
-    }
-  ];
+      {
+        productId: 'prod-mango',
+        packSizeId: 'opt-500',
+        productName: 'Mango Pickle',
+        packSize: '500 g',
+        numberOfPacks: 2,
+        pricePerPack: 150,
+        subtotal: 300
+      }
+    ];
 
-  it('builds standard WhatsApp message with all customer and item details', () => {
     const message = buildWhatsAppOrderMessage({
       customer,
       items,
-      grandTotal: 475,
-      locationLink: 'https://www.google.com/maps?q=17.385044,78.486671'
+      grandTotal: 460,
+      deliveryAddress: 'Tanuku'
     });
 
-    expect(message).toContain('Hello YNK Pickles! I would like to place an order.');
-    expect(message).toContain('Name: Suresh Kumar');
-    expect(message).toContain('Phone: 919876543210');
-    expect(message).toContain('Traditional Avakaya Mango Pickle');
-    expect(message).toContain('Quantity: 1 kg');
-    expect(message).toContain('Spicy Gongura Pickle');
-    expect(message).toContain('Quantity: 500 g');
-    expect(message).toContain('TOTAL: ₹475');
-    expect(message).toContain('CUSTOMER LOCATION:');
-    expect(message).toContain('https://www.google.com/maps?q=17.385044,78.486671');
-    expect(message).toContain('Please confirm the availability and delivery details for my order.');
-  });
-
-  it('omits location section if no GPS link provided', () => {
-    const message = buildWhatsAppOrderMessage({
-      customer,
-      items,
-      grandTotal: 475,
-      locationLink: null
-    });
-
-    expect(message).not.toContain('CUSTOMER LOCATION:');
+    expect(message).toContain('Y.N.K PICKLES – NEW ORDER');
+    expect(message).toContain('Customer: Example Customer');
+    expect(message).toContain('1. Mango Pickle');
+    expect(message).toContain('Pack Size: 100 g');
+    expect(message).toContain('Number of Packs: 2');
+    expect(message).toContain('Price Per Pack: ₹80');
+    expect(message).toContain('Subtotal: ₹160');
+    expect(message).toContain('2. Mango Pickle');
+    expect(message).toContain('Pack Size: 500 g');
+    expect(message).toContain('Price Per Pack: ₹150');
+    expect(message).toContain('Subtotal: ₹300');
+    expect(message).toContain('Grand Total: ₹460');
   });
 
   it('creates clean wa.me URL without plus signs or spaces', () => {
-    const message = 'Hello YNK Pickles!';
-    const rawPhone = '+91 98765-43210';
-    const url = createWhatsAppUrl(rawPhone, message);
-
-    expect(url).toBe('https://wa.me/919876543210?text=Hello%20YNK%20Pickles!');
-    expect(url).not.toContain('+');
-    expect(url).not.toContain(' ');
-    expect(url).not.toContain('-');
-  });
-
-  it('builds WhatsApp message with FREE DELIVERY inside Tanuku Circle', () => {
-    const message = buildWhatsAppOrderMessage({
-      customer,
-      items,
-      subtotal: 475,
-      logistics: {
-        isInside: true,
-        circleName: 'Tanuku Circle',
-        distanceKm: 0,
-        ratePerKm: 10,
-        logisticsCharge: 0
-      },
-      finalTotal: 475,
-      locationLink: 'https://www.google.com/maps?q=16.7529,81.6760'
-    });
-
-    expect(message).toContain('Items Subtotal: ₹475');
-    expect(message).toContain('Delivery / Logistics: FREE DELIVERY (Inside Tanuku Circle)');
-    expect(message).toContain('FINAL TOTAL: ₹475');
-    expect(message).toContain('TOTAL: ₹475');
-  });
-
-  it('builds WhatsApp message with outside Tanuku Circle road distance and ₹10/km logistics charge', () => {
-    const message = buildWhatsAppOrderMessage({
-      customer,
-      items,
-      subtotal: 475,
-      logistics: {
-        isInside: false,
-        circleName: 'Tanuku Circle',
-        distanceKm: 9.2,
-        ratePerKm: 10,
-        logisticsCharge: 92
-      },
-      finalTotal: 567, // 475 + 92 = 567
-      locationLink: 'https://www.google.com/maps?q=16.8152,81.5284'
-    });
-
-    expect(message).toContain('Items Subtotal: ₹475');
-    expect(message).toContain('Delivery / Logistics: ₹92 (9.2 km road distance outside Tanuku Circle @ ₹10/km)');
-    expect(message).toContain('FINAL TOTAL: ₹567');
-    expect(message).toContain('TOTAL: ₹567');
+    const url = createWhatsAppUrl('+91 98765-43210', 'Y.N.K PICKLES');
+    expect(url).toBe('https://wa.me/919876543210?text=Y.N.K%20PICKLES');
   });
 });

@@ -1,9 +1,20 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../../services/api.js';
 import { ProductCard } from '../../components/products/ProductCard.jsx';
-import { Search, Filter, Sparkles, RefreshCw, AlertCircle } from 'lucide-react';
+import { useCart } from '../../context/CartContext.jsx';
+import { formatCurrency } from '../../utils/pricing.js';
+import {
+  Search,
+  Sparkles,
+  RefreshCw,
+  AlertCircle,
+  ShoppingBag,
+  ArrowRight
+} from 'lucide-react';
 
 export const MarketplacePage = () => {
+  const { itemCount, grandTotal } = useCart();
   const [products, setProducts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -42,21 +53,55 @@ export const MarketplacePage = () => {
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8">
       {/* Warm Foodie Hero Banner */}
-      <section className="relative rounded-3xl overflow-hidden bg-gradient-to-r from-amber-700 via-mango-700 to-olive-900 text-white p-8 sm:p-12 mb-10 shadow-lg">
+      <section className="relative rounded-3xl overflow-hidden bg-gradient-to-r from-amber-700 via-mango-700 to-olive-900 text-white p-8 sm:p-12 mb-8 shadow-lg">
         <div className="absolute inset-0 bg-black/20 backdrop-blur-[1px]"></div>
         <div className="relative z-10 max-w-2xl">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md text-mango-200 text-xs font-semibold uppercase tracking-wider mb-4">
+          {/*<div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md text-mango-200 text-xs font-semibold uppercase tracking-wider mb-4">
             <Sparkles className="w-3.5 h-3.5 text-mango-300" />
             Handcrafted with Heritage Spices
-          </div>
-          <h1 className="text-3xl sm:text-5xl font-display font-black tracking-tight leading-tight mb-4">
+          </div>*/}
+          <h1 className="text-3xl sm:text-5xl font-display tracking-tight leading-tight mb-4 text-mango-300">
             Authentic South Indian Pickles Delivered Fresh
           </h1>
-          <p className="text-sm sm:text-base text-cream-100 font-normal leading-relaxed mb-6">
-            Sun-dried mangoes, organic gongura, stone-ground masalas, and pure cold-pressed oils. Order in seconds directly via WhatsApp.
+          <p className="text-sm sm:text-base text-cream-100 font-normal leading-relaxed mb-2">
+            Select your preferred pack size, add pickles to your cart, and proceed from your cart whenever you are ready — no account required.
           </p>
         </div>
       </section>
+
+      {/* Highlighted Cart Banner (Cart Access Only — No Direct Checkout on Marketplace) */}
+      {itemCount > 0 && (
+        <div
+          data-testid="marketplace-cart-banner"
+          className="mb-8 bg-gradient-to-r from-olive-900 via-olive-800 to-mango-900 text-white rounded-3xl p-4 sm:p-5 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 shadow-lg border border-olive-700"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-amber-400 text-stone-950 flex items-center justify-center shrink-0 shadow-sm">
+              <ShoppingBag className="w-5 h-5" />
+            </div>
+            <div>
+              <p className="text-sm font-extrabold">
+                {itemCount} {itemCount === 1 ? 'pack' : 'packs'} added to Cart
+              </p>
+              <p className="text-xs text-olive-100">
+                Cart Total:{' '}
+                <span className="font-black text-amber-300 text-sm">
+                  {formatCurrency(grandTotal)}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          <Link
+            to="/cart"
+            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-stone-950 text-xs font-extrabold shadow-md transition active:scale-[0.98]"
+          >
+            <ShoppingBag className="w-4 h-4" />
+            <span>View Cart &amp; Review ({itemCount})</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </Link>
+        </div>
+      )}
 
       {/* Filter and Search Bar */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 mb-8">
@@ -82,12 +127,12 @@ export const MarketplacePage = () => {
           ].map((tab) => (
             <button
               key={tab.id}
+              type="button"
               onClick={() => setSelectedUnit(tab.id)}
-              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition ${
-                selectedUnit === tab.id
-                  ? 'bg-olive-800 text-white shadow-sm'
-                  : 'bg-white text-gray-600 hover:bg-cream-100 border border-cream-200'
-              }`}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition ${selectedUnit === tab.id
+                ? 'bg-olive-800 text-white shadow-sm'
+                : 'bg-white text-gray-600 hover:bg-cream-100 border border-cream-200'
+                }`}
             >
               {tab.label}
             </button>
@@ -116,6 +161,7 @@ export const MarketplacePage = () => {
           <h3 className="text-lg font-bold text-gray-900 mb-1">Could not load marketplace</h3>
           <p className="text-xs text-gray-600 mb-4">{error}</p>
           <button
+            type="button"
             onClick={fetchProducts}
             className="inline-flex items-center gap-2 bg-olive-800 hover:bg-olive-900 text-white text-xs font-semibold px-4 py-2 rounded-xl transition"
           >
@@ -133,6 +179,7 @@ export const MarketplacePage = () => {
             Try adjusting your search keywords or unit filters.
           </p>
           <button
+            type="button"
             onClick={() => {
               setSearchQuery('');
               setSelectedUnit('all');

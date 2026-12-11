@@ -1,94 +1,62 @@
-import React, { useState, useEffect } from 'react';
-import { Plus, Minus, ShoppingBag, AlertTriangle, Check, Info } from 'lucide-react';
-import {
-  formatCurrency,
-  formatPriceBasisLabel,
-  formatUnit,
-  calculateItemSubtotal
-} from '../../utils/pricing.js';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Plus, Minus, ShoppingBag, AlertTriangle, Check } from 'lucide-react';
+import { formatCurrency } from '../../utils/pricing.js';
+import { getEffectivePurchaseOptions } from '../../utils/cart.js';
 import { useCart } from '../../context/CartContext.jsx';
 
 export const ProductCard = ({ product }) => {
-  const { addToCart, loading } = useCart();
+  const { cart, addToCart, loading } = useCart();
 
-  const isAvailable = product.isActive && product.stockQuantity > 0 && product.isStockAvailable;
-  const isGramUnit = product.measurementUnit === 'g';
-  const increment =
-    product.purchaseIncrement || (isGramUnit ? 100 : product.measurementUnit === 'piece' ? 1 : 0.5);
-  const minQty = product.minPurchaseQty || (isGramUnit ? 100 : product.measurementUnit === 'piece' ? 1 : 0.25);
+  const packOptions = useMemo(() => getEffectivePurchaseOptions(product), [product]);
+  const isAvailable =
+    product.isActive !== false &&
+    product.stockQuantity > 0 &&
+    product.isStockAvailable !== false &&
+    packOptions.length > 0;
 
-  const [quantity, setQuantity] = useState(minQty);
-  const [inputVal, setInputVal] = useState(String(minQty));
+  const [selectedPackId, setSelectedPackId] = useState(() =>
+    packOptions[0] ? packOptions[0].packSizeId : ''
+  );
+  const [packs, setPacks] = useState(1);
   const [imageLoaded, setImageLoaded] = useState(false);
   const [imageError, setImageError] = useState(false);
-  const [validationError, setValidationError] = useState('');
 
-  // Synchronize when product changes
+  // Keep selected option synchronized when product or its options update
   useEffect(() => {
-    setQuantity(minQty);
-    setInputVal(String(minQty));
-  }, [product._id]);
+    const firstId = packOptions[0] ? packOptions[0].packSizeId : '';
+    setSelectedPackId((prev) =>
+      packOptions.some((opt) => opt.packSizeId === prev) ? prev : firstId
+    );
+    setPacks(1);
+    setImageError(false);
+  }, [product._id, packOptions]);
 
-  // Handle manual input change
-  const handleInputChange = (e) => {
-    const raw = e.target.value;
-    setInputVal(raw);
+  const selectedOption =
+    packOptions.find((opt) => opt.packSizeId === selectedPackId) || packOptions[0] || null;
 
-    if (raw === '') {
-      setValidationError('Please enter a quantity.');
-      return;
-    }
+  const productCartItems = (cart?.items || []).filter(
+    (item) => String(item?.productId || item?.product?._id) === String(product?._id)
+  );
 
-    const parsed = parseFloat(raw);
-    if (isNaN(parsed) || parsed <= 0) {
-      setValidationError('Please enter a valid positive quantity.');
-      return;
-    }
-
-    if (parsed > product.stockQuantity) {
-      setValidationError(`Exceeds stock of ${product.stockQuantity} ${product.measurementUnit}.`);
-      return;
-    }
-
-    if (parsed < minQty) {
-      setValidationError(`Minimum order is ${minQty} ${product.measurementUnit}.`);
-      return;
-    }
-
-    setValidationError('');
-    setQuantity(parsed);
+  const handleIncrementPacks = () => {
+    setPacks((prev) => prev + 1);
   };
 
-  const handleIncrement = () => {
-    const next = Math.round((quantity + increment) * 100) / 100;
-    if (next <= product.stockQuantity) {
-      setQuantity(next);
-      setInputVal(String(next));
-      setValidationError('');
-    }
-  };
-
-  const handleDecrement = () => {
-    const prev = Math.round((quantity - increment) * 100) / 100;
-    if (prev >= minQty) {
-      setQuantity(prev);
-      setInputVal(String(prev));
-      setValidationError('');
-    }
+  const handleDecrementPacks = () => {
+    setPacks((prev) => (prev > 1 ? prev - 1 : 1));
   };
 
   const handleAddToCart = async () => {
-    const num = parseFloat(inputVal);
-    if (isNaN(num) || num <= 0 || validationError || !isAvailable) return;
-    await addToCart(product._id, num);
+    if (!isAvailable || !selectedOption) return;
+    const added = await addToCart(product, selectedOption, packs);
+    if (added) {
+      setPacks(1);
+    }
   };
 
-  const currentSubtotal = calculateItemSubtotal(
-    product,
-    parseFloat(inputVal) > 0 ? parseFloat(inputVal) : 0
-  );
+  const currentPrice = selectedOption ? selectedOption.price : Number(product.price) || 0;
+  const currentSubtotal = Math.round(currentPrice * packs * 100) / 100;
 
-  // Safe image fallback
   const fallbackImage =
     'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?auto=format&fit=crop&w=800&q=80';
   const displayImage = imageError || !product.imageUrl ? fallbackImage : product.imageUrl;
@@ -108,8 +76,8 @@ export const ProductCard = ({ product }) => {
           loading="lazy"
         />
 
-        {/* Stock Badge */}
-        <div className="absolute top-3 left-3">
+        {/* Stock & In-Cart Badges */}
+        <div className="absolute top-3 left-3 flex flex-wrap gap-1.5">
           {isAvailable ? (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-700/90 text-white backdrop-blur-md shadow-xs">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse"></span>
@@ -121,6 +89,16 @@ export const ProductCard = ({ product }) => {
               Out of Stock
             </span>
           )}
+
+          {productCartItems.map((ci) => (
+            <span
+              key={ci.cartItemKey}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-400/95 text-stone-950 backdrop-blur-md shadow-xs"
+            >
+              <Check className="w-3 h-3" />
+              {ci.numberOfPacks ?? ci.packs} × {ci.packSize || ci.packLabel}
+            </span>
+          ))}
         </div>
 
         {/* Unit Tag */}
@@ -145,16 +123,18 @@ export const ProductCard = ({ product }) => {
           )}
         </div>
 
-        <div className="mt-4 pt-3 border-t border-cream-100">
-          {/* Price display with unit basis */}
-          <div className="flex items-baseline justify-between mb-2">
+        <div className="mt-4 pt-3 border-t border-cream-100 space-y-3">
+          {/* Selected Pack Price Display */}
+          <div className="flex items-baseline justify-between">
             <div>
               <span className="text-2xl font-black text-gray-900 tracking-tight">
-                {formatCurrency(product.price)}
+                {formatCurrency(currentPrice)}
               </span>
-              <span className="text-xs text-gray-500 font-medium ml-1">
-                / {product.priceBasisUnit || (product.priceBasis > 1 ? `${product.priceBasis} ${product.measurementUnit}` : product.measurementUnit)}
-              </span>
+              {selectedOption && (
+                <span className="text-xs text-gray-500 font-semibold ml-1.5">
+                  / {selectedOption.label}
+                </span>
+              )}
             </div>
 
             {isAvailable && (
@@ -164,77 +144,91 @@ export const ProductCard = ({ product }) => {
             )}
           </div>
 
-          {/* Manual Quantity Entry with Plus/Minus Shortcuts */}
           {isAvailable ? (
-            <div className="space-y-2.5">
-              {/* Quantity Input Group */}
+            <div className="space-y-3">
+              {/* Predefined Pack Size Selector (NO manual input) */}
               <div>
-                <div className="flex items-center justify-between text-[11px] text-gray-500 mb-1">
-                  <span>Enter Quantity:</span>
-                  {currentSubtotal > 0 && !validationError && (
-                    <span className="font-bold text-olive-800">
-                      Subtotal: {formatCurrency(currentSubtotal)}
-                    </span>
-                  )}
+                <div className="text-[11px] font-bold uppercase tracking-wider text-gray-600 mb-1.5">
+                  Select Pack Size:
                 </div>
+                <div
+                  className="grid grid-cols-2 gap-1.5"
+                  role="radiogroup"
+                  aria-label={`Select Pack Size for ${product.name}`}
+                >
+                  {packOptions.map((opt) => {
+                    const isSelected = selectedOption && selectedOption.packSizeId === opt.packSizeId;
+                    return (
+                      <button
+                        key={opt.packSizeId}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        onClick={() => setSelectedPackId(opt.packSizeId)}
+                        className={`px-2.5 py-2 rounded-xl border text-left transition flex items-center justify-between gap-1 text-xs ${
+                          isSelected
+                            ? 'border-mango-600 bg-amber-50 text-mango-900 font-extrabold ring-2 ring-mango-500/20 shadow-2xs'
+                            : 'border-cream-200 bg-cream-50/70 hover:bg-cream-100 text-gray-700 font-semibold'
+                        }`}
+                      >
+                        <span className="truncate">{opt.label}</span>
+                        <span className={isSelected ? 'text-mango-700' : 'text-gray-500'}>
+                          {formatCurrency(opt.price)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-                <div className="flex items-center gap-1.5 bg-cream-50 rounded-2xl p-1.5 border border-cream-200">
+              {/* Controlled Pack Count (+/- buttons only, NO typing) */}
+              <div className="flex items-center justify-between gap-3 bg-cream-50 rounded-2xl px-3 py-2 border border-cream-200">
+                <span className="text-xs font-bold text-gray-700">Packs:</span>
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleDecrement}
-                    disabled={quantity <= minQty}
-                    className="w-8 h-8 rounded-xl bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-30 transition shadow-2xs shrink-0"
-                    aria-label="Decrease quantity"
+                    onClick={handleDecrementPacks}
+                    disabled={packs <= 1}
+                    className="w-8 h-8 rounded-xl bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-30 transition shadow-2xs"
+                    aria-label={`Decrease packs for ${product.name}`}
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
 
-                  <div className="flex-1 flex items-center justify-center relative">
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={inputVal}
-                      onChange={handleInputChange}
-                      className="w-full text-center font-mono font-bold text-sm bg-transparent border-none focus:outline-none focus:ring-0 text-gray-900"
-                    />
-                    <span className="text-xs font-semibold text-gray-500 mr-2 shrink-0">
-                      {product.measurementUnit}
-                    </span>
-                  </div>
+                  <span
+                    className="min-w-[28px] text-center font-mono font-black text-sm text-gray-900"
+                    data-testid="pack-count"
+                  >
+                    {packs}
+                  </span>
 
                   <button
                     type="button"
-                    onClick={handleIncrement}
-                    disabled={quantity + increment > product.stockQuantity}
-                    className="w-8 h-8 rounded-xl bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-30 transition shadow-2xs shrink-0"
-                    aria-label="Increase quantity"
+                    onClick={handleIncrementPacks}
+                    className="w-8 h-8 rounded-xl bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 transition shadow-2xs"
+                    aria-label={`Increase packs for ${product.name}`}
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
                 </div>
-
-                {validationError && (
-                  <p className="text-[11px] text-red-600 mt-1 flex items-center gap-1">
-                    <AlertTriangle className="w-3 h-3 shrink-0" />
-                    <span>{validationError}</span>
-                  </p>
-                )}
               </div>
 
-              {/* Add to Cart Button */}
+              {/* Highlighted Add to Cart Button */}
               <button
                 type="button"
                 onClick={handleAddToCart}
-                disabled={loading || Boolean(validationError)}
-                className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-mango-500 to-mango-600 hover:from-mango-600 hover:to-mango-700 disabled:opacity-40 text-white font-bold py-2.5 px-4 rounded-xl shadow-xs hover:shadow transition active:scale-[0.99] text-xs"
+                disabled={loading}
+                className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-mango-500 to-mango-600 hover:from-mango-600 hover:to-mango-700 disabled:opacity-40 text-white font-bold py-2.5 px-4 rounded-xl shadow-sm hover:shadow transition active:scale-[0.99] text-xs"
               >
                 <ShoppingBag className="w-4 h-4" />
-                <span>Add to Cart ({formatCurrency(currentSubtotal)})</span>
+                <span>
+                  Add to Cart • {packs} × {selectedOption?.label} ({formatCurrency(currentSubtotal)})
+                </span>
               </button>
             </div>
           ) : (
             <button
+              type="button"
               disabled
               className="w-full py-2.5 px-4 rounded-xl bg-gray-100 text-gray-400 font-semibold text-xs cursor-not-allowed flex items-center justify-center gap-1.5"
             >

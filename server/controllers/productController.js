@@ -1,8 +1,10 @@
 import { Product } from '../models/Product.js';
+import { getEffectivePurchaseOptions, validateGuestCartItems } from '../utils/pricing.js';
 
 /**
  * Get active products for customer marketplace
- * Displays active products with availability status derived from stock.
+ * Displays active products with availability status derived from stock
+ * and effective predefined purchase quantity options.
  */
 export const getActiveProducts = async (req, res, next) => {
   try {
@@ -25,9 +27,10 @@ export const getActiveProducts = async (req, res, next) => {
       .sort({ isStockAvailable: -1, createdAt: -1 })
       .lean();
 
-    // Map availability accurately
+    // Map availability and authoritative predefined pack options accurately
     const formatted = products.map((p) => ({
       ...p,
+      availableQuantities: getEffectivePurchaseOptions(p),
       isStockAvailable: p.stockQuantity > 0 && p.isStockAvailable !== false
     }));
 
@@ -63,8 +66,61 @@ export const getProductById = async (req, res, next) => {
       success: true,
       product: {
         ...product,
+        availableQuantities: getEffectivePurchaseOptions(product),
         isStockAvailable: product.stockQuantity > 0 && product.isStockAvailable !== false
       }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Public endpoint: Validates selected pack-size options and recalculates all
+ * prices, subtotals, and grand total strictly from MongoDB Product documents.
+ * Never trusts prices or totals sent by the frontend.
+ */
+export const validateGuestCart = async (req, res, next) => {
+  try {
+    const { items } = req.body;
+
+    if (!Array.isArray(items)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cart items array is required.'
+      });
+    }
+
+    if (items.length === 0) {
+      return res.status(200).json({
+        success: true,
+        valid: true,
+        cart: {
+          items: [],
+          grandTotal: 0,
+          hasIssues: false,
+          issues: []
+        }
+      });
+    }
+
+    const validIds = [
+      ...new Set(
+        items
+          .map((item) => item?.productId)
+          .filter((id) => typeof id === 'string' && /^[0-9a-fA-F]{24}$/.test(id))
+      )
+    ];
+
+    const dbProducts = await Product.find({ _id: { $in: validIds } }).lean();
+    const productsById = new Map(dbProducts.map((p) => [String(p._id), p]));
+
+    const result = validateGuestCartItems(items, productsById);
+
+    res.status(200).json({
+      success: true,
+      valid: !result.hasIssues,
+      cart: result
     });
   } catch (error) {
     next(error);

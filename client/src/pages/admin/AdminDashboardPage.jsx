@@ -422,14 +422,28 @@ export const AdminDashboardPage = () => {
                       </td>
 
                       <td className="py-3.5 px-4">
-                        <div className="flex items-baseline gap-1">
-                          <span className="font-black text-stone-900 text-sm">
-                            {formatCurrency(p.price)}
-                          </span>
-                          <span className="text-[11px] text-stone-500 font-medium">
-                            / {p.priceBasisUnit || (p.priceBasis > 1 ? `${p.priceBasis} ${p.measurementUnit}` : p.measurementUnit)}
-                          </span>
-                        </div>
+                        {Array.isArray(p.availableQuantities) && p.availableQuantities.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {p.availableQuantities.map((opt, idx) => (
+                              <span
+                                key={opt._id || idx}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-[11px] font-bold text-stone-800"
+                              >
+                                <span>{opt.label}:</span>
+                                <span className="text-amber-800">{formatCurrency(opt.price)}</span>
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="flex items-baseline gap-1">
+                            <span className="font-black text-stone-900 text-sm">
+                              {formatCurrency(p.price)}
+                            </span>
+                            <span className="text-[11px] text-stone-500 font-medium">
+                              / {p.priceBasisUnit || (p.priceBasis > 1 ? `${p.priceBasis} ${p.measurementUnit}` : p.measurementUnit)}
+                            </span>
+                          </div>
+                        )}
                       </td>
 
                       <td className="py-3.5 px-4">

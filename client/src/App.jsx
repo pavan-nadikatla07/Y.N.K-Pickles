@@ -1,5 +1,5 @@
 import React from 'react';
-import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router-dom';
 import { useAuth } from './context/AuthContext.jsx';
 
 // Customer Layout & Pages
@@ -10,10 +10,6 @@ import { InstallPrompt } from './components/layout/InstallPrompt.jsx';
 import { MarketplacePage } from './pages/customer/MarketplacePage.jsx';
 import { CartPage } from './pages/customer/CartPage.jsx';
 import { CheckoutPage } from './pages/customer/CheckoutPage.jsx';
-import { LoginPage } from './pages/auth/LoginPage.jsx';
-import { RegisterPage } from './pages/auth/RegisterPage.jsx';
-import { ForgotPasswordPage } from './pages/auth/ForgotPasswordPage.jsx';
-import { CustomerProfilePage } from './pages/customer/CustomerProfilePage.jsx';
 
 // Admin Layout & Pages
 import { AdminLayout } from './components/layout/AdminLayout.jsx';
@@ -25,28 +21,7 @@ import { AdminStockPage } from './pages/admin/AdminStockPage.jsx';
 import { AdminWhatsAppPage } from './pages/admin/AdminWhatsAppPage.jsx';
 import { AdminEmailSettingsPage } from './pages/admin/AdminEmailSettingsPage.jsx';
 import { AdminProfilePage } from './pages/admin/AdminProfilePage.jsx';
-
-/**
- * Route guard: Requires authenticated customer or admin
- */
-const ProtectedCustomerRoute = ({ children }) => {
-  const { isAuthenticated, loading } = useAuth();
-  const location = useLocation();
-
-  if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center text-xs text-gray-400">
-        Authenticating...
-      </div>
-    );
-  }
-
-  if (!isAuthenticated) {
-    return <Navigate to="/login" state={{ from: location }} replace />;
-  }
-
-  return children;
-};
+import { ForgotPasswordPage } from './pages/auth/ForgotPasswordPage.jsx';
 
 /**
  * Route guard: Strictly requires authenticated administrator
@@ -89,7 +64,7 @@ const CustomerWrapper = ({ children }) => {
 export default function App() {
   return (
     <Routes>
-      {/* Customer Facing Routes */}
+      {/* Customer Facing Guest Routes (No Authentication Required) */}
       <Route
         path="/"
         element={
@@ -110,53 +85,7 @@ export default function App() {
         path="/checkout"
         element={
           <CustomerWrapper>
-            <ProtectedCustomerRoute>
-              <CheckoutPage />
-            </ProtectedCustomerRoute>
-          </CustomerWrapper>
-        }
-      />
-      <Route
-        path="/login"
-        element={
-          <CustomerWrapper>
-            <LoginPage />
-          </CustomerWrapper>
-        }
-      />
-      <Route
-        path="/register"
-        element={
-          <CustomerWrapper>
-            <RegisterPage />
-          </CustomerWrapper>
-        }
-      />
-      <Route
-        path="/forgot-password"
-        element={
-          <CustomerWrapper>
-            <ForgotPasswordPage />
-          </CustomerWrapper>
-        }
-      />
-      <Route
-        path="/profile"
-        element={
-          <CustomerWrapper>
-            <ProtectedCustomerRoute>
-              <CustomerProfilePage />
-            </ProtectedCustomerRoute>
-          </CustomerWrapper>
-        }
-      />
-      <Route
-        path="/settings"
-        element={
-          <CustomerWrapper>
-            <ProtectedCustomerRoute>
-              <CustomerProfilePage />
-            </ProtectedCustomerRoute>
+            <CheckoutPage />
           </CustomerWrapper>
         }
       />
@@ -164,6 +93,7 @@ export default function App() {
       {/* Admin Portal Login & Password Recovery */}
       <Route path="/admin/login" element={<AdminLoginPage />} />
       <Route path="/admin/forgot-password" element={<ForgotPasswordPage />} />
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
 
       {/* Protected Admin Portal with Sidebar */}
       <Route
@@ -185,7 +115,7 @@ export default function App() {
         <Route path="profile" element={<AdminProfilePage />} />
       </Route>
 
-      {/* Fallback 404 route */}
+      {/* Fallback route: redirects unknown or legacy customer auth paths directly to storefront */}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );
