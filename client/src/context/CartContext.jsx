@@ -54,9 +54,32 @@ export const CartProvider = ({ children }) => {
           productName: item.productName || item.product?.name || ''
         }));
 
-        const data = await api.validateGuestCart(payload);
+        let data;
+        try {
+          data = await api.validateGuestCart(payload);
+        } catch (firstErr) {
+          // One quick automatic retry on transient 502/503 DB reconnect or network glitch
+          const isTransient = firstErr?.status === 502 || firstErr?.status === 503 || firstErr?.name === 'TypeError';
+          if (throwOnError && isTransient) {
+            await new Promise((r) => setTimeout(r, 150));
+            data = await api.validateGuestCart(payload);
+          } else {
+            throw firstErr;
+          }
+        }
+
         if (data.success && data.cart) {
-          return commitCart(buildCartState(data.cart.items));
+          // When server flags unavailable/deleted items (product: null), keep authoritative server cart
+          // so issues are never silently dropped on the client.
+          const nextCart = data.cart.hasIssues
+            ? {
+                items: data.cart.items || [],
+                grandTotal: roundMoney(data.cart.grandTotal),
+                hasIssues: true,
+                issues: Array.isArray(data.cart.issues) ? data.cart.issues : []
+              }
+            : buildCartState(data.cart.items);
+          return commitCart(nextCart);
         }
         return buildCartState(currentItems);
       } catch (err) {

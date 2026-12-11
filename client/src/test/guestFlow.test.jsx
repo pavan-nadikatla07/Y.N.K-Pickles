@@ -67,9 +67,9 @@ const MOCK_PRODUCTS = [
   }
 ];
 
-const flushTimersAndPromises = async () => {
+const flushTimersAndPromises = async (ms = 320) => {
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 320));
+    await new Promise((r) => setTimeout(r, ms));
   });
 };
 
@@ -112,6 +112,14 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
   let capturedAdminSaveBody = null;
   let mockGeocodeDisplayName = 'NH16 Service Road, Tanuku, West Godavari, Andhra Pradesh 534211';
   let mockGeocodeShouldFail = false;
+  let mockWhatsAppConfig = { ok: true, status: 200, whatsappNumber: '919988776655', isConfigured: true };
+  let mockLogisticsQuote = {
+    success: true,
+    isInside: true,
+    logisticsCharge: 0,
+    distanceKm: 0,
+    ratePerKm: 10
+  };
 
   beforeEach(() => {
     localStorage.clear();
@@ -120,6 +128,14 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     capturedAdminSaveBody = null;
     mockGeocodeDisplayName = 'NH16 Service Road, Tanuku, West Godavari, Andhra Pradesh 534211';
     mockGeocodeShouldFail = false;
+    mockWhatsAppConfig = { ok: true, status: 200, whatsappNumber: '919988776655', isConfigured: true };
+    mockLogisticsQuote = {
+      success: true,
+      isInside: true,
+      logisticsCharge: 0,
+      distanceKm: 0,
+      ratePerKm: 10
+    };
 
     globalThis.fetch = vi.fn(async (url, options = {}) => {
       const urlStr = String(url);
@@ -140,13 +156,7 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
         return {
           ok: true,
           status: 200,
-          json: async () => ({
-            success: true,
-            isInside: true,
-            logisticsCharge: 0,
-            distanceKm: 0,
-            ratePerKm: 10
-          })
+          json: async () => mockLogisticsQuote
         };
       }
       if (urlStr.includes('/api/v1/products/validate-cart')) {
@@ -196,9 +206,14 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
       }
       if (urlStr.includes('/api/v1/settings/whatsapp')) {
         return {
-          ok: true,
-          status: 200,
-          json: async () => ({ success: true, whatsappNumber: '919988776655', isConfigured: true })
+          ok: mockWhatsAppConfig.ok,
+          status: mockWhatsAppConfig.status,
+          json: async () => ({
+            success: mockWhatsAppConfig.ok && Boolean(mockWhatsAppConfig.whatsappNumber),
+            whatsappNumber: mockWhatsAppConfig.whatsappNumber,
+            isConfigured: mockWhatsAppConfig.isConfigured,
+            message: mockWhatsAppConfig.ok ? undefined : 'Store settings unavailable'
+          })
         };
       }
       if (urlStr.includes('/api/v1/auth/me')) {
@@ -833,6 +848,196 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     const textarea = view.container.querySelector('#checkout-address');
     expect(textarea).not.toBeNull();
     expect(textarea.value).toBe('');
+
+    await view.unmount();
+  });
+
+  it('handles missing WhatsApp number cleanly, handles popup blocker fallback, and includes outside-Tanuku delivery charges', async () => {
+    localStorage.setItem(
+      GUEST_CART_STORAGE_KEY,
+      JSON.stringify([
+        {
+          cartItemKey: 'p1::opt-100',
+          productId: 'p1',
+          packSizeId: 'opt-100',
+          productName: 'Mango Pickle',
+          packSize: '100 g',
+          pricePerPack: 80,
+          numberOfPacks: 1,
+          subtotal: 80,
+          product: MOCK_PRODUCTS[0]
+        }
+      ])
+    );
+
+    mockWhatsAppConfig = { ok: false, status: 503, whatsappNumber: '', isConfigured: false };
+    mockLogisticsQuote = {
+      success: true,
+      isInside: false,
+      logisticsCharge: 50,
+      distanceKm: 5,
+      ratePerKm: 10
+    };
+    mockGeocodeDisplayName = 'Attili Road, Relangi, Andhra Pradesh';
+    window.google = {
+      maps: {
+        Geocoder: class {
+          async geocode() {
+            return { results: [{ formatted_address: mockGeocodeDisplayName, place_id: 'gp-out' }] };
+          }
+        }
+      }
+    };
+
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: {
+        getCurrentPosition: vi.fn((successCb) => {
+          successCb({
+            coords: { latitude: 16.71, longitude: 81.61, accuracy: 25 },
+            timestamp: Date.now()
+          });
+        })
+      }
+    });
+
+    const view = await renderAppAt('/checkout');
+
+    // Fill details & detect + confirm outside-Tanuku GPS location
+    const setVal = async (selector, val) => {
+      const el = view.container.querySelector(selector);
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      await act(async () => {
+        setter.call(el, val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    await setVal('#checkout-name', 'Sita');
+    await setVal('#checkout-phone', '9876543210');
+
+    await act(async () => {
+      view.container.querySelector('[data-testid="gps-location-btn"]').click();
+    });
+    await flushTimersAndPromises();
+
+    expect(view.container.textContent).toContain('₹50');
+    expect(view.container.textContent).toContain('₹130'); // 80 + 50 delivery
+
+    await act(async () => {
+      view.container.querySelector('[data-testid="confirm-address-btn"]').click();
+    });
+
+    // Click Place Order with WhatsApp while store WhatsApp number is unavailable -> clear error & cart intact
+    await act(async () => {
+      view.container
+        .querySelector('[data-testid="place-order-whatsapp-btn"]')
+        .closest('form')
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushTimersAndPromises(360);
+
+    expect(window.open).not.toHaveBeenCalled();
+    expect(view.container.querySelector('[data-testid="order-submit-error"]').textContent).toContain(
+      'unavailable'
+    );
+    expect(JSON.parse(localStorage.getItem(GUEST_CART_STORAGE_KEY))).toHaveLength(1);
+
+    // Restore store WhatsApp number, simulate popup blocker returning null -> modal offers direct WhatsApp link & cart preserved
+    mockWhatsAppConfig = { ok: true, status: 200, whatsappNumber: '917989057316', isConfigured: true };
+    window.open = vi.fn(() => null);
+
+    await act(async () => {
+      view.container
+        .querySelector('form')
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushTimersAndPromises();
+
+    expect(window.open).toHaveBeenCalledTimes(1);
+    const decoded = decodeURIComponent(window.open.mock.calls[0][0].split('?text=')[1]);
+    expect(decoded).toContain('Total Product Amount: ₹80');
+    expect(decoded).toContain('Delivery Charges: ₹50 (5 km road distance outside Tanuku Circle @ ₹10/km)');
+    expect(decoded).toContain('Grand Total: ₹130');
+    expect(view.container.textContent).toContain('Open WhatsApp Now');
+    expect(JSON.parse(localStorage.getItem(GUEST_CART_STORAGE_KEY))).toHaveLength(1);
+
+    await view.unmount();
+  });
+
+  it('refines stale cached GPS location silently with fresh GPS fix and prevents duplicate simultaneous clicks', async () => {
+    localStorage.setItem(
+      GUEST_CART_STORAGE_KEY,
+      JSON.stringify([
+        {
+          cartItemKey: 'p1::opt-100',
+          productId: 'p1',
+          packSizeId: 'opt-100',
+          productName: 'Mango Pickle',
+          packSize: '100 g',
+          pricePerPack: 80,
+          numberOfPacks: 1,
+          subtotal: 80,
+          product: MOCK_PRODUCTS[0]
+        }
+      ])
+    );
+
+    let callNum = 0;
+    window.google = {
+      maps: {
+        Geocoder: class {
+          async geocode({ location }) {
+            return {
+              results: [
+                {
+                  formatted_address:
+                    location.lat > 16.755
+                      ? 'Fresh GPS Street, Tanuku 534211'
+                      : 'Stale Cached Road, Tanuku 534211',
+                  place_id: 'gp-refine'
+                }
+              ]
+            };
+          }
+        }
+      }
+    };
+
+    const geoSpy = vi.fn((successCb) => {
+      callNum += 1;
+      if (callNum === 1) {
+        // Stale coarse cached location (>15s old & accuracy >150m)
+        successCb({
+          coords: { latitude: 16.751, longitude: 81.681, accuracy: 300 },
+          timestamp: Date.now() - 45000
+        });
+      } else {
+        // Refined fresh location arriving 30ms later
+        setTimeout(() => {
+          successCb({
+            coords: { latitude: 16.759, longitude: 81.689, accuracy: 12 },
+            timestamp: Date.now()
+          });
+        }, 30);
+      }
+    });
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: { getCurrentPosition: geoSpy }
+    });
+
+    const view = await renderAppAt('/checkout');
+
+    await act(async () => {
+      view.container.querySelector('[data-testid="gps-location-btn"]').click();
+    });
+    await flushTimersAndPromises();
+
+    // Fresh coordinate address should replace stale cached address automatically before confirmation
+    expect(geoSpy).toHaveBeenCalledTimes(2);
+    expect(view.container.querySelector('[data-testid="detected-gps-address"]').textContent).toContain(
+      'Fresh GPS Street, Tanuku 534211'
+    );
 
     await view.unmount();
   });

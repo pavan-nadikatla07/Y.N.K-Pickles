@@ -21,8 +21,16 @@ import {
   Edit3
 } from 'lucide-react';
 import { formatCurrency } from '../../utils/pricing.js';
-import { buildWhatsAppOrderMessage, createWhatsAppUrl } from '../../utils/whatsapp.js';
-import { reverseGeocodeCoordinates } from '../../utils/googleMapsLoader.js';
+import {
+  buildWhatsAppOrderMessage,
+  createWhatsAppUrl,
+  normalizeWhatsAppNumber
+} from '../../utils/whatsapp.js';
+import {
+  isGoogleMapsConfigured,
+  loadGoogleMapsScript,
+  reverseGeocodeCoordinates
+} from '../../utils/googleMapsLoader.js';
 import { isValidCustomerPhone } from '../../utils/cart.js';
 
 export const CheckoutPage = () => {
@@ -49,9 +57,14 @@ export const CheckoutPage = () => {
 
   // Live GPS Coordinates, Reverse Geocoding & Tanuku Circle Logistics Quote
   const gpsRequestIdRef = useRef(0);
+  const userInteractedWithAddressRef = useRef(false);
+  const inFlightLogisticsRef = useRef(null);
+  const isSubmittingRef = useRef(false);
   const [gpsCoords, setGpsCoords] = useState(null);
   const [gpsResolvedAddress, setGpsResolvedAddress] = useState('');
   const [gpsStatus, setGpsStatus] = useState('idle'); // idle | locating | success | error
+  const [resolvingAddress, setResolvingAddress] = useState(false);
+  const [gpsRefining, setGpsRefining] = useState(false);
   const [gpsError, setGpsError] = useState('');
   const [gpsWarning, setGpsWarning] = useState('');
   const [logisticsData, setLogisticsData] = useState(null);
@@ -59,6 +72,7 @@ export const CheckoutPage = () => {
 
   // Order Submission & Completion Modal State
   const [validatingOrder, setValidatingOrder] = useState(false);
+  const [orderError, setOrderError] = useState('');
   const [showCompletionModal, setShowCompletionModal] = useState(false);
   const [whatsAppOpenBlocked, setWhatsAppOpenBlocked] = useState(false);
   const [generatedWhatsAppUrl, setGeneratedWhatsAppUrl] = useState('');
@@ -69,16 +83,35 @@ export const CheckoutPage = () => {
     try {
       setLoadingSettings(true);
       setSettingsError(null);
-      const data = await api.getWhatsAppNumber();
-      if (data.success && data.whatsappNumber) {
-        setDestinationNumber(data.whatsappNumber);
-      } else {
-        setSettingsError(
-          'Store WhatsApp number is currently unconfigured. Please try again shortly.'
-        );
+
+      let data;
+      try {
+        data = await api.getWhatsAppNumber();
+      } catch (firstErr) {
+        const isTransient =
+          firstErr?.status === 502 || firstErr?.status === 503 || firstErr?.name === 'TypeError';
+        if (isTransient) {
+          await new Promise((r) => setTimeout(r, 150));
+          data = await api.getWhatsAppNumber();
+        } else {
+          throw firstErr;
+        }
       }
+
+      const normalizedNum = normalizeWhatsAppNumber(data?.whatsappNumber);
+      if (data?.success && normalizedNum) {
+        setDestinationNumber(normalizedNum);
+        return normalizedNum;
+      }
+
+      setDestinationNumber('');
+      setSettingsError(
+        'Store WhatsApp number is currently unconfigured or invalid. Please retry shortly.'
+      );
+      return '';
     } catch (err) {
       setSettingsError('Failed to fetch store WhatsApp number: ' + err.message);
+      return '';
     } finally {
       setLoadingSettings(false);
     }
@@ -89,9 +122,88 @@ export const CheckoutPage = () => {
     refreshCart();
   }, [refreshCart]);
 
-  // Primary Address Option: Detect Live GPS Location on explicit customer click only
+  const resolveGpsCoordinatesAsync = async (lat, lng, reqId, isRefinement = false) => {
+    // Run reverse geocoding AND logistics quote concurrently instead of waiting sequentially
+    if (!isRefinement || !userInteractedWithAddressRef.current) {
+      setResolvingAddress(true);
+    }
+    setLoadingLogistics(true);
+
+    const geocodePromise = reverseGeocodeCoordinates(lat, lng).catch(() => null);
+    const logisticsPromise = api
+      .getLogisticsQuote(lat, lng, '')
+      .then((quote) => (quote?.success ? quote : null))
+      .catch(() => null);
+    inFlightLogisticsRef.current = logisticsPromise;
+
+    const geocoded = await geocodePromise;
+    if (reqId !== gpsRequestIdRef.current) return;
+
+    const geocodeSucceeded = Boolean(
+      geocoded &&
+        geocoded.source !== 'coordinates' &&
+        geocoded.formattedAddress &&
+        geocoded.formattedAddress.trim().length >= 5
+    );
+
+    if (!isRefinement || !userInteractedWithAddressRef.current) {
+      if (geocodeSucceeded) {
+        const resolvedAddr = geocoded.formattedAddress.trim();
+        setGpsResolvedAddress(resolvedAddr);
+        setDeliveryAddress(resolvedAddr);
+        setIsEditingAddress(false);
+        setGpsWarning('');
+      } else {
+        // Never use a fake or guessed address if geocoding fails
+        setGpsResolvedAddress('');
+        setDeliveryAddress('');
+        setIsEditingAddress(true);
+        setGpsWarning(
+          'GPS coordinates captured, but automatic address lookup failed. Please type your house/street address below and confirm.'
+        );
+      }
+      setResolvingAddress(false);
+    }
+
+    const quote = await logisticsPromise;
+    if (reqId !== gpsRequestIdRef.current) return;
+    if (quote) {
+      setLogisticsData(quote);
+    } else if (!isRefinement) {
+      setLogisticsData(null);
+    }
+    setLoadingLogistics(false);
+  };
+
+  const applyGpsFailure = (err, reqId) => {
+    if (reqId !== gpsRequestIdRef.current) return;
+    let msg =
+      'GPS location is currently unavailable on your device. Please enter your delivery address manually.';
+    if (err && (err.code === 1 || err.code === err.PERMISSION_DENIED)) {
+      msg =
+        'Location permission was denied. You can retry after allowing location access or enter your delivery address manually.';
+    } else if (err && (err.code === 2 || err.code === err.POSITION_UNAVAILABLE)) {
+      msg =
+        'GPS location is currently unavailable. Please enter your delivery address manually.';
+    } else if (err && (err.code === 3 || err.code === err.TIMEOUT)) {
+      msg =
+        'GPS location request timed out. Please try again or enter your delivery address manually.';
+    }
+    setGpsCoords(null);
+    setGpsResolvedAddress('');
+    setResolvingAddress(false);
+    setGpsRefining(false);
+    setGpsStatus('error');
+    setGpsError(msg);
+  };
+
+  // Primary Address Option: Fast two-stage Live GPS Detection (explicit customer click only)
   const handleDetectGps = () => {
+    if (gpsStatus === 'locating') return;
+
     const reqId = ++gpsRequestIdRef.current;
+    userInteractedWithAddressRef.current = false;
+    inFlightLogisticsRef.current = null;
 
     // Keep GPS and manual addresses completely separate
     setAddressMode('gps');
@@ -100,8 +212,11 @@ export const CheckoutPage = () => {
     setDeliveryAddress('');
     setGpsCoords(null);
     setGpsResolvedAddress('');
+    setResolvingAddress(false);
+    setGpsRefining(false);
     setGpsError('');
     setGpsWarning('');
+    setOrderError('');
     setLogisticsData(null);
     setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
 
@@ -115,90 +230,86 @@ export const CheckoutPage = () => {
 
     setGpsStatus('locating');
 
+    // Warm up Google Maps script in parallel with GPS acquisition (never blocks location fix)
+    if (
+      isGoogleMapsConfigured() &&
+      !(window.google && window.google.maps && window.google.maps.Geocoder)
+    ) {
+      loadGoogleMapsScript(2500).catch(() => {});
+    }
+
+    const handlePositionSuccess = (position, isRefinement = false) => {
+      if (reqId !== gpsRequestIdRef.current) return;
+
+      const lat = position.coords.latitude;
+      const lng = position.coords.longitude;
+      const accuracy = typeof position.coords.accuracy === 'number' ? position.coords.accuracy : null;
+      const ageMs = position.timestamp ? Math.max(0, Date.now() - position.timestamp) : 0;
+      const needsFreshRefinement =
+        !isRefinement && (ageMs > 15000 || (accuracy !== null && accuracy > 150));
+
+      setGpsCoords({ lat, lng });
+      setGpsStatus('success');
+      if (isRefinement) {
+        setGpsRefining(false);
+      }
+
+      resolveGpsCoordinatesAsync(lat, lng, reqId, isRefinement);
+
+      // If initial fix came from an older browser cache or coarse cell tower, fetch a fresh
+      // high-accuracy GPS update in the background without blocking the UI
+      if (needsFreshRefinement) {
+        setGpsRefining(true);
+        navigator.geolocation.getCurrentPosition(
+          (freshPos) => {
+            if (reqId !== gpsRequestIdRef.current) return;
+            setGpsRefining(false);
+            if (!userInteractedWithAddressRef.current) {
+              const fLat = freshPos.coords.latitude;
+              const fLng = freshPos.coords.longitude;
+              setGpsCoords({ lat: fLat, lng: fLng });
+              resolveGpsCoordinatesAsync(fLat, fLng, reqId, true);
+            }
+          },
+          () => {
+            if (reqId === gpsRequestIdRef.current) {
+              setGpsRefining(false);
+            }
+          },
+          {
+            enableHighAccuracy: true,
+            timeout: 6000,
+            maximumAge: 0
+          }
+        );
+      }
+    };
+
+    // Stage 1: Fast cached/network-assisted location (<1s typical response)
     navigator.geolocation.getCurrentPosition(
-      async (position) => {
-        if (reqId !== gpsRequestIdRef.current) return;
-
-        const lat = position.coords.latitude;
-        const lng = position.coords.longitude;
-        setGpsCoords({ lat, lng });
-
-        let resolvedAddress = '';
-        let geocodeSucceeded = false;
-        try {
-          const geocoded = await reverseGeocodeCoordinates(lat, lng);
-          if (reqId !== gpsRequestIdRef.current) return;
-          if (
-            geocoded &&
-            geocoded.source !== 'coordinates' &&
-            geocoded.formattedAddress &&
-            geocoded.formattedAddress.trim().length >= 5
-          ) {
-            resolvedAddress = geocoded.formattedAddress.trim();
-            geocodeSucceeded = true;
-          }
-        } catch {
-          if (reqId !== gpsRequestIdRef.current) return;
-          geocodeSucceeded = false;
-        }
-
-        if (geocodeSucceeded) {
-          setGpsResolvedAddress(resolvedAddress);
-          setDeliveryAddress(resolvedAddress);
-          setIsEditingAddress(false);
-          setGpsWarning('');
-        } else {
-          // Never fill a fake or guessed address if geocoding fails
-          setGpsResolvedAddress('');
-          setDeliveryAddress('');
-          setIsEditingAddress(true);
-          setGpsWarning(
-            'GPS coordinates captured, but automatic address lookup failed. Please type your house/street address below and confirm.'
-          );
-        }
-
-        setGpsStatus('success');
-
-        try {
-          setLoadingLogistics(true);
-          const quote = await api.getLogisticsQuote(lat, lng, resolvedAddress);
-          if (reqId !== gpsRequestIdRef.current) return;
-          if (quote.success) {
-            setLogisticsData(quote);
-          }
-        } catch {
-          if (reqId === gpsRequestIdRef.current) {
-            setLogisticsData(null);
-          }
-        } finally {
-          if (reqId === gpsRequestIdRef.current) {
-            setLoadingLogistics(false);
-          }
-        }
-      },
+      (pos) => handlePositionSuccess(pos, false),
       (err) => {
         if (reqId !== gpsRequestIdRef.current) return;
-        let msg =
-          'GPS location is currently unavailable on your device. Please enter your delivery address manually.';
+        // Stop immediately on Permission Denied
         if (err && (err.code === 1 || err.code === err.PERMISSION_DENIED)) {
-          msg =
-            'Location permission was denied. You can retry after allowing location access or enter your delivery address manually.';
-        } else if (err && (err.code === 2 || err.code === err.POSITION_UNAVAILABLE)) {
-          msg =
-            'GPS location is currently unavailable. Please enter your delivery address manually.';
-        } else if (err && (err.code === 3 || err.code === err.TIMEOUT)) {
-          msg =
-            'GPS location request timed out. Please try again or enter your delivery address manually.';
+          applyGpsFailure(err, reqId);
+          return;
         }
-        setGpsCoords(null);
-        setGpsResolvedAddress('');
-        setGpsStatus('error');
-        setGpsError(msg);
+        // Stage 2: High-accuracy fallback if fast fix unavailable/timed out
+        navigator.geolocation.getCurrentPosition(
+          (pos2) => handlePositionSuccess(pos2, false),
+          (err2) => applyGpsFailure(err2, reqId),
+          {
+            enableHighAccuracy: true,
+            timeout: 6000,
+            maximumAge: 0
+          }
+        );
       },
       {
-        enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 0
+        enableHighAccuracy: false,
+        timeout: 4500,
+        maximumAge: 60000
       }
     );
   };
@@ -206,6 +317,8 @@ export const CheckoutPage = () => {
   // Secondary Address Option: Switch cleanly to manual entry without mixing any GPS state
   const handleSelectManualMode = () => {
     gpsRequestIdRef.current += 1;
+    userInteractedWithAddressRef.current = true;
+    inFlightLogisticsRef.current = null;
     if (addressMode === 'gps') {
       setDeliveryAddress('');
     }
@@ -214,9 +327,12 @@ export const CheckoutPage = () => {
     setIsEditingAddress(true);
     setGpsCoords(null);
     setGpsResolvedAddress('');
+    setResolvingAddress(false);
+    setGpsRefining(false);
     setGpsStatus('idle');
     setGpsError('');
     setGpsWarning('');
+    setOrderError('');
     setLogisticsData(null);
     setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
   };
@@ -231,9 +347,11 @@ export const CheckoutPage = () => {
       }));
       return;
     }
+    userInteractedWithAddressRef.current = true;
     setDeliveryAddress(trimmed);
     setAddressConfirmed(true);
     setIsEditingAddress(false);
+    setOrderError('');
     setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
   };
 
@@ -273,39 +391,75 @@ export const CheckoutPage = () => {
   const handlePlaceOrder = async (e) => {
     e.preventDefault();
 
+    if (isSubmittingRef.current || validatingOrder) {
+      return;
+    }
+
+    setOrderError('');
+
     if (!validateForm()) {
-      toastError('Please complete and confirm all required delivery details.');
+      const errMsg = 'Please complete and confirm all required delivery details.';
+      setOrderError(errMsg);
+      toastError(errMsg);
       return;
     }
 
-    if (!destinationNumber) {
-      toastError('Store WhatsApp number is currently unavailable. Please retry.');
-      return;
-    }
-
+    isSubmittingRef.current = true;
     try {
       setValidatingOrder(true);
+
+      // Retrieve latest store WhatsApp number if missing (handles transient initial load drops cleanly)
+      let storeWhatsApp = normalizeWhatsAppNumber(destinationNumber);
+      if (!storeWhatsApp) {
+        storeWhatsApp = await fetchWhatsAppNumber();
+      }
+      if (!storeWhatsApp) {
+        const msg =
+          'Store WhatsApp number is currently unavailable. Please tap retry or try again in a moment.';
+        setOrderError(msg);
+        toastError(msg);
+        return;
+      }
 
       // Authoritative backend validation: recalculates all prices, pack options, and totals from MongoDB
       const latestCart = await refreshCart({ throwOnError: true });
 
       if (!latestCart || latestCart.items.length === 0) {
-        toastError('Your cart is empty. Please add products before placing an order.');
+        const msg = 'Your cart is empty. Please add products before placing an order.';
+        setOrderError(msg);
+        toastError(msg);
         navigate('/');
         return;
       }
 
       if (latestCart.hasIssues) {
-        toastError(
+        const msg =
           latestCart.issues?.[0] ||
-            'Some items in your cart have stock or pack-size updates. Please review your cart.'
-        );
+          'Some items in your cart have stock or pack-size updates. Please review your cart.';
+        setOrderError(msg);
+        toastError(msg);
         navigate('/cart');
         return;
       }
 
+      // Ensure active logistics calculation finishes before computing Grand Total (bounded wait)
+      let activeLogistics = logisticsData;
+      if (addressMode === 'gps' && gpsCoords && !activeLogistics && inFlightLogisticsRef.current) {
+        try {
+          activeLogistics = await Promise.race([
+            inFlightLogisticsRef.current,
+            new Promise((resolve) => setTimeout(() => resolve(null), 3000))
+          ]);
+          if (activeLogistics) {
+            setLogisticsData(activeLogistics);
+          }
+        } catch {
+          activeLogistics = null;
+        }
+      }
+
       const itemsSubtotal = latestCart.grandTotal;
-      const logisticsCharge = logisticsData ? logisticsData.logisticsCharge || 0 : 0;
+      const logisticsCharge = activeLogistics ? activeLogistics.logisticsCharge || 0 : 0;
       const calculatedFinalTotal = Math.round((itemsSubtotal + logisticsCharge) * 100) / 100;
 
       const mapUrl =
@@ -321,16 +475,19 @@ export const CheckoutPage = () => {
         items: latestCart.items,
         grandTotal: calculatedFinalTotal,
         subtotal: itemsSubtotal,
-        logistics: logisticsData,
+        logistics: activeLogistics,
         finalTotal: calculatedFinalTotal,
         deliveryAddress: deliveryAddress.trim(),
         locationLink: mapUrl,
         deliveryNotes: orderNotes.trim()
       });
 
-      const whatsAppUrl = createWhatsAppUrl(destinationNumber, prefilledMessage);
+      const whatsAppUrl = createWhatsAppUrl(storeWhatsApp, prefilledMessage);
       if (!whatsAppUrl) {
-        toastError('Failed to generate WhatsApp order link.');
+        const msg =
+          'Configured store WhatsApp number appears invalid. Please contact Y.N.K Pickles support.';
+        setOrderError(msg);
+        toastError(msg);
         return;
       }
 
@@ -338,8 +495,14 @@ export const CheckoutPage = () => {
       setGeneratedWhatsAppUrl(whatsAppUrl);
 
       // Open WhatsApp (supports both WhatsApp Mobile App & WhatsApp Web)
-      // Cart is NOT automatically cleared until customer confirms they sent the message
-      const openedWindow = window.open(whatsAppUrl, '_blank');
+      // Cart is NOT cleared automatically until customer confirms sending the WhatsApp message
+      let openedWindow = null;
+      try {
+        openedWindow = window.open(whatsAppUrl, '_blank');
+      } catch {
+        openedWindow = null;
+      }
+
       if (openedWindow) {
         try {
           openedWindow.opener = null;
@@ -353,11 +516,13 @@ export const CheckoutPage = () => {
 
       setShowCompletionModal(true);
     } catch (err) {
-      toastError(
-        err.message || 'Unable to verify live catalog prices. Please check your connection and try again.'
-      );
+      const msg =
+        err.message || 'Unable to verify your order right now. Please check your connection and try again.';
+      setOrderError(msg);
+      toastError(msg);
     } finally {
       setValidatingOrder(false);
+      isSubmittingRef.current = false;
     }
   };
 
@@ -681,7 +846,21 @@ export const CheckoutPage = () => {
                   </div>
                 )}
 
-                {isEditingAddress ? (
+                {gpsRefining && (
+                  <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-800 flex items-center gap-2">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
+                    <span>Quick cached location shown — refining live GPS precision...</span>
+                  </div>
+                )}
+
+                {resolvingAddress && !isEditingAddress && (
+                  <div className="p-3 rounded-xl bg-white border border-cream-200 text-xs text-gray-600 flex items-center gap-2">
+                    <RefreshCw className="w-4 h-4 animate-spin text-mango-600 shrink-0" />
+                    <span>Looking up readable street address...</span>
+                  </div>
+                )}
+
+                {!resolvingAddress && isEditingAddress ? (
                   <div className="space-y-2.5">
                     <label
                       htmlFor="checkout-address"
@@ -696,6 +875,7 @@ export const CheckoutPage = () => {
                         rows={3}
                         value={deliveryAddress}
                         onChange={(e) => {
+                          userInteractedWithAddressRef.current = true;
                           setDeliveryAddress(e.target.value);
                           setAddressConfirmed(false);
                           if (fieldErrors.deliveryAddress) {
@@ -730,7 +910,7 @@ export const CheckoutPage = () => {
                       </button>
                     </div>
                   </div>
-                ) : (
+                ) : !resolvingAddress ? (
                   <div className="space-y-3">
                     <div
                       data-testid="detected-gps-address"
@@ -764,6 +944,7 @@ export const CheckoutPage = () => {
                         <button
                           type="button"
                           onClick={() => {
+                            userInteractedWithAddressRef.current = true;
                             setIsEditingAddress(true);
                             setAddressConfirmed(false);
                           }}
@@ -784,7 +965,7 @@ export const CheckoutPage = () => {
                       </button>
                     </div>
                   </div>
-                )}
+                ) : null}
               </div>
             )}
 
@@ -1026,8 +1207,19 @@ export const CheckoutPage = () => {
           </div>
         )}
 
-        {/* 4. Highlighted Order via WhatsApp CTA */}
-        <div className="bg-gradient-to-br from-olive-800 to-olive-950 text-white rounded-3xl p-6 sm:p-8 shadow-xl">
+        {/* 4. Highlighted Place Order with WhatsApp CTA */}
+        <div className="bg-gradient-to-br from-olive-800 to-olive-950 text-white rounded-3xl p-6 sm:p-8 shadow-xl space-y-4">
+          {orderError && (
+            <div
+              role="alert"
+              data-testid="order-submit-error"
+              className="p-3.5 rounded-2xl bg-red-950/60 border border-red-400/50 text-xs text-red-100 flex items-start gap-2.5"
+            >
+              <AlertCircle className="w-4 h-4 text-red-300 shrink-0 mt-0.5" />
+              <span>{orderError}</span>
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
             <div>
               <p className="text-xs text-olive-300 font-semibold uppercase tracking-wider">
@@ -1043,18 +1235,19 @@ export const CheckoutPage = () => {
 
             <button
               type="submit"
-              disabled={validatingOrder || loadingSettings || !destinationNumber}
+              disabled={validatingOrder}
+              data-testid="place-order-whatsapp-btn"
               className="w-full sm:w-auto flex items-center justify-center gap-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-white font-extrabold px-7 py-4 rounded-2xl shadow-lg hover:shadow-emerald-500/25 transition active:scale-[0.98] text-sm shrink-0"
             >
               {validatingOrder ? (
                 <>
                   <RefreshCw className="w-5 h-5 animate-spin" />
-                  <span>Validating Order...</span>
+                  <span>Preparing Order...</span>
                 </>
               ) : (
                 <>
                   <MessageCircle className="w-5 h-5 fill-white" />
-                  <span>Order via WhatsApp</span>
+                  <span>Place Order with WhatsApp</span>
                 </>
               )}
             </button>

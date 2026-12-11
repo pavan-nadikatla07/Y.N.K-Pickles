@@ -4,6 +4,8 @@ import { validateGuestCart } from '../controllers/productController.js';
 import { addToCart, updateCartItem, removeCartItem } from '../controllers/cartController.js';
 import { Product } from '../models/Product.js';
 import { Cart } from '../models/Cart.js';
+import { normalizePhone } from '../validators/phoneValidator.js';
+import { calculateLogisticsQuote } from '../utils/logisticsService.js';
 
 describe('Backend Pack-Size Validation, Separate Cart Entries & Tamper Protection', () => {
   const mangoDbProduct = {
@@ -263,5 +265,48 @@ describe('Backend Pack-Size Validation, Separate Cart Entries & Tamper Protectio
 
     prodByIdSpy.mockRestore();
     cartFindOneSpy.mockRestore();
+  });
+
+  it('normalizes WhatsApp numbers cleanly without leading zeros or formatting chars', () => {
+    expect(normalizePhone('7989057316')).toBe('917989057316');
+    expect(normalizePhone('07989057316')).toBe('917989057316');
+    expect(normalizePhone('0091 79890-57316')).toBe('917989057316');
+    expect(normalizePhone('0000000000')).toBeNull();
+  });
+
+  it('calculates free Tanuku Circle delivery and caches ₹10/km outside quotes on OSRM fallback', async () => {
+    const insideQuote = await calculateLogisticsQuote({ latitude: 16.754, longitude: 81.681 });
+    expect(insideQuote.isInside).toBe(true);
+    expect(insideQuote.logisticsCharge).toBe(0);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('routes.googleapis.com')) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({ error: { message: 'Permission denied' } })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ code: 'Ok', routes: [{ distance: 6500 }] })
+      };
+    });
+
+    try {
+      const outsideQuote = await calculateLogisticsQuote({ latitude: 16.95, longitude: 81.78 });
+      expect(outsideQuote.isInside).toBe(false);
+      expect(outsideQuote.distanceKm).toBe(6.5);
+      expect(outsideQuote.logisticsCharge).toBe(65);
+      expect(outsideQuote.routingProvider).toBe('osrm');
+
+      // Second call at same coordinates uses 5-min in-memory cache without re-fetching
+      const callCountAfterFirst = fetchSpy.mock.calls.length;
+      const cachedQuote = await calculateLogisticsQuote({ latitude: 16.95, longitude: 81.78 });
+      expect(cachedQuote.logisticsCharge).toBe(65);
+      expect(fetchSpy.mock.calls.length).toBe(callCountAfterFirst);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

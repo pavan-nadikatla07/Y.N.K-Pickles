@@ -57,8 +57,8 @@ export const buildWhatsAppOrderMessage = ({
     .join('\n\n');
 
   let totalSection = '';
+  const itemsSubtotalVal = subtotal !== undefined ? Number(subtotal) : Number(grandTotal);
   if (logistics) {
-    const itemsSubtotalVal = subtotal !== undefined ? subtotal : grandTotal;
     const computedFinalTotal =
       finalTotal !== undefined
         ? finalTotal
@@ -66,22 +66,28 @@ export const buildWhatsAppOrderMessage = ({
 
     let logisticsLine = '';
     if (logistics.isInside) {
-      logisticsLine = 'Delivery / Logistics: FREE DELIVERY (Inside Tanuku Circle)';
+      logisticsLine = 'Delivery Charges: FREE DELIVERY (Inside Tanuku Circle)';
     } else {
       const dist = logistics.distanceKm ?? 0;
       const rate = logistics.ratePerKm ?? 10;
       const charge = logistics.logisticsCharge ?? Math.round(dist * rate);
-      logisticsLine = `Delivery / Logistics: ${formatCurrency(charge)} (${dist} km road distance outside Tanuku Circle @ ₹${rate}/km)`;
+      logisticsLine = `Delivery Charges: ${formatCurrency(charge)} (${dist} km road distance outside Tanuku Circle @ ₹${rate}/km)`;
     }
 
     totalSection = [
       '',
-      `Items Subtotal: ${formatCurrency(itemsSubtotalVal)}`,
+      `Total Product Amount: ${formatCurrency(itemsSubtotalVal)}`,
       logisticsLine,
       `Grand Total: ${formatCurrency(computedFinalTotal)}`
     ].join('\n');
   } else {
-    totalSection = `\nGrand Total: ${formatCurrency(grandTotal)}`;
+    const payableTotal = finalTotal !== undefined ? finalTotal : grandTotal;
+    totalSection = [
+      '',
+      `Total Product Amount: ${formatCurrency(itemsSubtotalVal)}`,
+      'Delivery Charges: Confirmed on WhatsApp (Free inside Tanuku Circle; ₹10/km outside)',
+      `Grand Total: ${formatCurrency(payableTotal)}`
+    ].join('\n');
   }
 
   let locationSection = '';
@@ -102,15 +108,33 @@ export const buildWhatsAppOrderMessage = ({
 };
 
 /**
+ * Normalizes a WhatsApp destination phone number to strict international E.164 digits
+ * (no '+', spaces, hyphens, or leading zeros; defaults 10-digit Indian numbers to '91...').
+ */
+export const normalizeWhatsAppNumber = (destinationNumber) => {
+  if (!destinationNumber) return null;
+
+  const digits = String(destinationNumber).replace(/\D/g, '').replace(/^0+/, '');
+  if (!digits || /^0+$/.test(digits)) return null;
+
+  if (digits.length === 10 && /^[6-9]\d{9}$/.test(digits)) {
+    return `91${digits}`;
+  }
+
+  if (digits.length < 10 || digits.length > 15) {
+    return null;
+  }
+
+  return digits;
+};
+
+/**
  * Normalizes destination number and creates official click-to-chat URL
  */
 export const createWhatsAppUrl = (destinationNumber, message) => {
-  if (!destinationNumber) return null;
-
-  // Clean to digits only, no '+' or spaces or hyphens
-  const cleanNumber = String(destinationNumber).replace(/\D/g, '');
+  const cleanNumber = normalizeWhatsAppNumber(destinationNumber);
   if (!cleanNumber) return null;
 
-  const encodedMessage = encodeURIComponent(message);
+  const encodedMessage = encodeURIComponent(message || '');
   return `https://wa.me/${cleanNumber}?text=${encodedMessage}`;
 };

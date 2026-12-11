@@ -8,8 +8,11 @@ export const normalizePhone = (input) => {
     return null;
   }
 
-  // Remove all non-numeric characters
-  const digits = input.replace(/\D/g, '');
+  // Remove all non-numeric characters and strip international leading zeros (0 / 00)
+  const digits = input.replace(/\D/g, '').replace(/^0+/, '');
+  if (!digits || /^0+$/.test(digits)) {
+    return null;
+  }
 
   // If 10 digits starting with 6, 7, 8, or 9 (standard Indian mobile)
   if (digits.length === 10 && /^[6-9]\d{9}$/.test(digits)) {

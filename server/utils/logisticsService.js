@@ -117,6 +117,9 @@ export const findNearestPointOnBoundary = (lat, lng) => {
  * 2. Falls back to Open Source Routing Machine (OSRM) driving route API.
  * Never guesses or fabricates distances.
  */
+const googleRoutesDisabledUntilRef = { value: 0 };
+const logisticsQuoteCache = new Map();
+
 export const computeRoadDistanceMeters = async (origin, destination) => {
   const originLat = Number(origin.lat);
   const originLng = Number(origin.lng);
@@ -136,9 +139,13 @@ export const computeRoadDistanceMeters = async (origin, destination) => {
     throw new Error('Invalid coordinate format for road distance calculation.');
   }
 
-  // 1. Try Google Routes API if GOOGLE_MAPS_API_KEY is configured
+  // 1. Try Google Routes API if GOOGLE_MAPS_API_KEY is configured and not in 401/403 cooldown
   const googleApiKey = process.env.GOOGLE_MAPS_API_KEY;
-  if (googleApiKey && googleApiKey.trim().length > 10) {
+  if (
+    googleApiKey &&
+    googleApiKey.trim().length > 10 &&
+    Date.now() >= googleRoutesDisabledUntilRef.value
+  ) {
     try {
       const response = await fetch(
         'https://routes.googleapis.com/directions/v2:computeRoutes',
@@ -153,7 +160,8 @@ export const computeRoadDistanceMeters = async (origin, destination) => {
             origin: { location: { latLng: { latitude: originLat, longitude: originLng } } },
             destination: { location: { latLng: { latitude: destLat, longitude: destLng } } },
             travelMode: 'DRIVE'
-          })
+          }),
+          signal: AbortSignal.timeout(3500)
         }
       );
 
@@ -167,6 +175,10 @@ export const computeRoadDistanceMeters = async (origin, destination) => {
         }
       } else {
         const errJson = await response.json().catch(() => ({}));
+        if (response.status === 401 || response.status === 403) {
+          // Avoid repeating 403 latency on every request when Routes API isn't enabled on this key
+          googleRoutesDisabledUntilRef.value = Date.now() + 10 * 60 * 1000;
+        }
         console.warn(
           '[Logistics] Google Routes API returned status',
           response.status,
@@ -183,7 +195,7 @@ export const computeRoadDistanceMeters = async (origin, destination) => {
   try {
     const res = await fetch(osrmUrl, {
       headers: { 'User-Agent': 'YNKPickles-LogisticsService/1.0' },
-      signal: AbortSignal.timeout(10000)
+      signal: AbortSignal.timeout(5000)
     });
 
     if (!res.ok) {
@@ -222,6 +234,15 @@ export const calculateLogisticsQuote = async ({ latitude, longitude, address = '
     throw new Error('Valid GPS coordinates (latitude and longitude) are required.');
   }
 
+  const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+  const cachedQuote = logisticsQuoteCache.get(cacheKey);
+  if (cachedQuote && Date.now() - cachedQuote.cachedAt < 5 * 60 * 1000) {
+    return {
+      ...cachedQuote.quote,
+      destinationCoords: { lat, lng }
+    };
+  }
+
   const RATE_PER_KM = 10;
   const isInside = isPointInTanukuCircle(lat, lng);
 
@@ -254,7 +275,7 @@ export const calculateLogisticsQuote = async ({ latitude, longitude, address = '
   // Calculate charge: Distance in km × ₹10
   const logisticsCharge = Math.round(distanceKm * RATE_PER_KM);
 
-  return {
+  const quote = {
     success: true,
     isInside: false,
     circleName: 'Tanuku Circle',
@@ -271,4 +292,9 @@ export const calculateLogisticsQuote = async ({ latitude, longitude, address = '
     destinationCoords: { lat, lng },
     routingProvider: roadResult.provider
   };
+
+  if (logisticsQuoteCache.size > 200) logisticsQuoteCache.clear();
+  logisticsQuoteCache.set(cacheKey, { quote, cachedAt: Date.now() });
+
+  return quote;
 };

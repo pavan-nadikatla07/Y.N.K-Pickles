@@ -3,6 +3,8 @@
  */
 
 let googleMapsPromise = null;
+let googleMapsBlockedUntil = 0;
+const reverseGeocodeCache = new Map();
 
 export const getGoogleMapsApiKey = () => {
   return import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
@@ -14,13 +16,17 @@ export const isGoogleMapsConfigured = () => {
 };
 
 /**
- * Dynamically load Google Maps script with Places library
+ * Dynamically load Google Maps script with Places library (non-blocking timeout & cooldown)
  */
-export const loadGoogleMapsScript = (timeoutMs = 5000) => {
+export const loadGoogleMapsScript = (timeoutMs = 2500) => {
   if (typeof window === 'undefined') return Promise.reject(new Error('Window unavailable'));
 
   if (window.google && window.google.maps) {
     return Promise.resolve(window.google.maps);
+  }
+
+  if (Date.now() < googleMapsBlockedUntil) {
+    return Promise.reject(new Error('Google Maps script temporarily unavailable; using fallback.'));
   }
 
   if (googleMapsPromise) {
@@ -55,6 +61,7 @@ export const loadGoogleMapsScript = (timeoutMs = 5000) => {
       if (settled) return;
       settled = true;
       googleMapsPromise = null;
+      googleMapsBlockedUntil = Date.now() + 60 * 1000;
       script.remove();
       reject(new Error('Timed out while loading Google Maps script.'));
     }, timeoutMs);
@@ -67,6 +74,7 @@ export const loadGoogleMapsScript = (timeoutMs = 5000) => {
         resolve(window.google.maps);
       } else {
         googleMapsPromise = null;
+        googleMapsBlockedUntil = Date.now() + 60 * 1000;
         script.remove();
         reject(new Error('Google Maps script loaded but window.google.maps is undefined.'));
       }
@@ -77,6 +85,7 @@ export const loadGoogleMapsScript = (timeoutMs = 5000) => {
       settled = true;
       clearTimeout(timerId);
       googleMapsPromise = null;
+      googleMapsBlockedUntil = Date.now() + 60 * 1000;
       script.remove();
       reject(new Error('Failed to load Google Maps script. Check network connection or API Key.'));
     };
@@ -88,11 +97,23 @@ export const loadGoogleMapsScript = (timeoutMs = 5000) => {
 };
 
 /**
- * Reverse geocode coordinates to a human-readable address
+ * Reverse geocode coordinates to a human-readable address with caching and bounded timeouts
  */
 export const reverseGeocodeCoordinates = async (latitude, longitude) => {
   if (latitude === null || longitude === null || isNaN(latitude) || isNaN(longitude)) {
     throw new Error('Valid latitude and longitude are required.');
+  }
+
+  const numLat = Number(latitude);
+  const numLng = Number(longitude);
+  const cacheKey = `${numLat.toFixed(4)},${numLng.toFixed(4)}`;
+  const cached = reverseGeocodeCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < 5 * 60 * 1000) {
+    return {
+      ...cached.result,
+      latitude: numLat,
+      longitude: numLng
+    };
   }
 
   // Load Google Maps SDK automatically when an API key is configured
@@ -101,63 +122,81 @@ export const reverseGeocodeCoordinates = async (latitude, longitude) => {
     !(window.google && window.google.maps && window.google.maps.Geocoder)
   ) {
     try {
-      await loadGoogleMapsScript();
+      await loadGoogleMapsScript(2500);
     } catch (loadErr) {
       console.warn('[Google Maps script load failed, falling back]:', loadErr.message);
     }
   }
 
-  // If Google Maps is available, use Google Geocoder
+  // If Google Maps is available, use Google Geocoder with bounded wait
   if (window.google && window.google.maps && window.google.maps.Geocoder) {
     try {
       const geocoder = new window.google.maps.Geocoder();
-      const response = await geocoder.geocode({
-        location: { lat: Number(latitude), lng: Number(longitude) }
-      });
+      const response = await Promise.race([
+        geocoder.geocode({ location: { lat: numLat, lng: numLng } }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Google Geocoder timed out')), 3000)
+        )
+      ]);
 
       if (response && response.results && response.results.length > 0) {
         const topResult = response.results[0];
-        return {
+        const result = {
           formattedAddress: topResult.formatted_address,
           placeId: topResult.place_id || '',
-          latitude: Number(latitude),
-          longitude: Number(longitude),
+          latitude: numLat,
+          longitude: numLng,
           source: 'google'
         };
+        if (reverseGeocodeCache.size > 50) reverseGeocodeCache.clear();
+        reverseGeocodeCache.set(cacheKey, { result, cachedAt: Date.now() });
+        return result;
       }
     } catch (gErr) {
       console.warn('[Google Geocoder error, falling back]:', gErr.message);
     }
   }
 
-  // Safe fallback: Free reverse geocoding via OpenStreetMap Nominatim
+  // Safe fallback: Free reverse geocoding via OpenStreetMap Nominatim with bounded timeout
   try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${latitude}&lon=${longitude}`,
-      { headers: { 'Accept-Language': 'en' } }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.display_name) {
-        return {
-          formattedAddress: data.display_name,
-          placeId: String(data.place_id || ''),
-          latitude: Number(latitude),
-          longitude: Number(longitude),
-          source: 'nominatim_fallback'
-        };
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 3000) : null;
+    try {
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${numLat}&lon=${numLng}`,
+        {
+          headers: { 'Accept-Language': 'en' },
+          ...(controller ? { signal: controller.signal } : {})
+        }
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.display_name) {
+          const result = {
+            formattedAddress: data.display_name,
+            placeId: String(data.place_id || ''),
+            latitude: numLat,
+            longitude: numLng,
+            source: 'nominatim_fallback'
+          };
+          if (reverseGeocodeCache.size > 50) reverseGeocodeCache.clear();
+          reverseGeocodeCache.set(cacheKey, { result, cachedAt: Date.now() });
+          return result;
+        }
       }
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   } catch (nomErr) {
     console.warn('[Nominatim reverse geocode error]:', nomErr.message);
   }
 
-  // Fallback to coordinate string if services unavailable
+  // Fallback to coordinate string if services unavailable (never cached so user can retry)
   return {
-    formattedAddress: `Location at ${latitude.toFixed(6)}, ${longitude.toFixed(6)}`,
+    formattedAddress: `Location at ${numLat.toFixed(6)}, ${numLng.toFixed(6)}`,
     placeId: '',
-    latitude: Number(latitude),
-    longitude: Number(longitude),
+    latitude: numLat,
+    longitude: numLng,
     source: 'coordinates'
   };
 };

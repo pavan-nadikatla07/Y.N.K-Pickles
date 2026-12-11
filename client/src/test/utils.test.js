@@ -6,7 +6,8 @@ import {
 } from '../utils/pricing.js';
 import {
   buildWhatsAppOrderMessage,
-  createWhatsAppUrl
+  createWhatsAppUrl,
+  normalizeWhatsAppNumber
 } from '../utils/whatsapp.js';
 import {
   GUEST_CART_STORAGE_KEY,
@@ -271,11 +272,45 @@ describe('WhatsApp Message Generation & URL Encoding', () => {
     expect(message).toContain('Pack Size: 500 g');
     expect(message).toContain('Price Per Pack: ₹150');
     expect(message).toContain('Subtotal: ₹300');
+    expect(message).toContain('Total Product Amount: ₹460');
+    expect(message).toContain('Delivery Charges:');
     expect(message).toContain('Grand Total: ₹460');
   });
 
-  it('creates clean wa.me URL without plus signs or spaces', () => {
+  it('includes outside Tanuku Circle delivery charges accurately in total payable amount', () => {
+    const message = buildWhatsAppOrderMessage({
+      customer,
+      items: [
+        {
+          productId: 'prod-mango',
+          packSizeId: 'opt-500',
+          productName: 'Mango Pickle',
+          packSize: '500 g',
+          numberOfPacks: 2,
+          pricePerPack: 150,
+          subtotal: 300
+        }
+      ],
+      subtotal: 300,
+      logistics: { isInside: false, distanceKm: 5.5, ratePerKm: 10, logisticsCharge: 55 },
+      finalTotal: 355,
+      grandTotal: 355,
+      deliveryAddress: 'Attili Road, West Godavari'
+    });
+
+    expect(message).toContain('Total Product Amount: ₹300');
+    expect(message).toContain('Delivery Charges: ₹55 (5.5 km road distance outside Tanuku Circle @ ₹10/km)');
+    expect(message).toContain('Grand Total: ₹355');
+  });
+
+  it('creates clean wa.me URL without plus signs, spaces, or leading zeros', () => {
+    expect(normalizeWhatsAppNumber('07989057316')).toBe('917989057316');
+    expect(normalizeWhatsAppNumber('0091 79890-57316')).toBe('917989057316');
+    expect(normalizeWhatsAppNumber('0000000000')).toBeNull();
+
     const url = createWhatsAppUrl('+91 98765-43210', 'Y.N.K PICKLES');
     expect(url).toBe('https://wa.me/919876543210?text=Y.N.K%20PICKLES');
+    expect(createWhatsAppUrl('07989057316', 'Hi')).toBe('https://wa.me/917989057316?text=Hi');
+    expect(createWhatsAppUrl('123', 'Hi')).toBeNull();
   });
 });
