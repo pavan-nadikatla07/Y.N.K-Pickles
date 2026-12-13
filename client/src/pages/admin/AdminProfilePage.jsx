@@ -54,15 +54,19 @@ export const AdminProfilePage = () => {
       return;
     }
 
-    // If changing email, trigger verification modal
+    // If changing email, trigger verification modal cleanly after OTP send succeeds
     if (email.trim().toLowerCase() !== (user?.email || '').toLowerCase()) {
-      setPendingNewEmail(email.trim().toLowerCase());
-      setShowEmailOtpModal(true);
+      const candidateEmail = email.trim().toLowerCase();
       try {
-        await api.requestEmailChangeOtp(email.trim().toLowerCase());
-        success(`Verification code sent to ${email.trim().toLowerCase()}.`);
+        setSavingProfile(true);
+        await api.requestEmailChangeOtp(candidateEmail);
+        setPendingNewEmail(candidateEmail);
+        setShowEmailOtpModal(true);
+        success(`Verification code sent to ${candidateEmail}.`);
       } catch (err) {
         error(err.message || 'Failed to dispatch verification code.');
+      } finally {
+        setSavingProfile(false);
       }
       return;
     }
@@ -163,14 +167,14 @@ export const AdminProfilePage = () => {
       {/* Title */}
       <div>
         <div className="flex items-center gap-2">
-          <h1 className="text-2xl font-display font-black text-white tracking-tight">
-            Administrator Profile & Credentials
+          <h1 className="text-2xl font-display font-black text-stone-900 tracking-tight">
+            Administrator Profile &amp; Credentials
           </h1>
-          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/20 text-amber-300 border border-amber-400/30 uppercase">
+          <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200 uppercase">
             Privileged
           </span>
         </div>
-        <p className="text-xs text-stone-400 mt-1">
+        <p className="text-xs text-stone-500 mt-1">
           Update your administrative contact details and manage security password with email OTP confirmation.
         </p>
       </div>

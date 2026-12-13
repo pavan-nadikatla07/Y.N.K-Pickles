@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../../context/CartContext.jsx';
+import { resolveAssetUrl } from '../../services/api.js';
 import {
   Trash2,
   Plus,
@@ -27,7 +28,8 @@ const CartItemRow = ({ item, updatePacks, removeItem, loading }) => {
 
   const fallbackImage =
     'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?auto=format&fit=crop&w=800&q=80';
-  const displayImage = imageError || !itemImage ? fallbackImage : itemImage;
+  const displayImage =
+    imageError || !itemImage ? fallbackImage : resolveAssetUrl(itemImage);
 
   return (
     <div

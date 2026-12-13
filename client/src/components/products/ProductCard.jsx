@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Plus, Minus, ShoppingBag, AlertTriangle, Check } from 'lucide-react';
 import { formatCurrency } from '../../utils/pricing.js';
 import { getEffectivePurchaseOptions } from '../../utils/cart.js';
+import { resolveAssetUrl } from '../../services/api.js';
 import { useCart } from '../../context/CartContext.jsx';
 
 export const ProductCard = ({ product }) => {
@@ -59,7 +60,8 @@ export const ProductCard = ({ product }) => {
 
   const fallbackImage =
     'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?auto=format&fit=crop&w=800&q=80';
-  const displayImage = imageError || !product.imageUrl ? fallbackImage : product.imageUrl;
+  const displayImage =
+    imageError || !product.imageUrl ? fallbackImage : resolveAssetUrl(product.imageUrl);
 
   return (
     <div className="bg-white rounded-3xl border border-cream-200 overflow-hidden shadow-xs hover:shadow-md transition-all duration-300 flex flex-col justify-between group">

@@ -3,13 +3,55 @@
  * Built on native fetch with cookie-based credentials
  */
 
-const API_BASE = '/api/v1';
+const API_ORIGIN = import.meta.env.VITE_API_URL
+  ? import.meta.env.VITE_API_URL.trim().replace(/\/+$/, '')
+  : '';
+const API_BASE = API_ORIGIN ? `${API_ORIGIN}/api/v1` : '/api/v1';
+
+const ADMIN_TOKEN_STORAGE_KEY = 'ynk_admin_session_token';
+
+const getSessionToken = () => {
+  try {
+    return typeof window !== 'undefined' ? window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+};
+
+export const setAdminSessionToken = (token) => {
+  try {
+    if (typeof window === 'undefined') return;
+    if (token) {
+      window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors cleanly
+  }
+};
+
+export const clearAdminSessionToken = () => setAdminSessionToken(null);
+
+/**
+ * Resolves uploaded product image URLs cleanly across Vite dev proxy, Vercel rewrites, and VITE_API_URL
+ */
+export const resolveAssetUrl = (url) => {
+  if (!url || typeof url !== 'string') return '';
+  if (/^(https?:|blob:|data:)/i.test(url)) return url;
+  if (API_ORIGIN && url.startsWith('/uploads/')) {
+    return `${API_ORIGIN}${url}`;
+  }
+  return url;
+};
 
 async function request(endpoint, options = {}) {
+  const token = getSessionToken();
   const config = {
     ...options,
     credentials: 'include',
     headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers
     }
   };
@@ -21,12 +63,20 @@ async function request(endpoint, options = {}) {
   }
 
   const response = await fetch(`${API_BASE}${endpoint}`, config);
-  const data = await response.json().catch(() => ({
-    success: false,
-    message: 'An unexpected response was received from the server.'
-  }));
+  const data = await response.json().catch(() => {
+    const isColdStartOrGateway = response.status === 502 || response.status === 503 || response.status === 504;
+    return {
+      success: false,
+      message: isColdStartOrGateway
+        ? 'Backend server is starting up or temporarily unavailable. Please try again in a few seconds.'
+        : 'An unexpected response was received from the server.'
+    };
+  });
 
   if (!response.ok) {
+    if (response.status === 401 && endpoint !== '/auth/login') {
+      clearAdminSessionToken();
+    }
     const error = new Error(data.message || `Request failed with status ${response.status}`);
     error.status = response.status;
     error.data = data;

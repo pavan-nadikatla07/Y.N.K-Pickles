@@ -152,7 +152,14 @@ export const getAllProductsAdmin = async (req, res, next) => {
       filter.measurementUnit = unit;
     }
 
-    const products = await Product.find(filter).sort({ createdAt: -1 });
+    let query = Product.find(filter).sort({ createdAt: -1 });
+    if (req.query.limit) {
+      const parsedLimit = parseInt(req.query.limit, 10);
+      if (Number.isInteger(parsedLimit) && parsedLimit > 0) {
+        query = query.limit(Math.min(parsedLimit, 200));
+      }
+    }
+    const products = await query;
 
     res.status(200).json({
       success: true,
@@ -462,12 +469,45 @@ export const updateProduct = async (req, res, next) => {
 };
 
 /**
- * Admin: Update product price directly (atomic operation)
+ * Admin: Update product price or pack-size prices directly (atomic operation)
  */
 export const updateProductPrice = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { price, priceBasis, priceBasisUnit } = req.body;
+    const { price, priceBasis, priceBasisUnit, availableQuantities } = req.body;
+
+    const product = await Product.findById(id);
+    if (!product) {
+      return res.status(404).json({
+        success: false,
+        message: 'Product not found.'
+      });
+    }
+
+    if (availableQuantities !== undefined) {
+      const parsedOptions = parseAvailableQuantities(availableQuantities);
+      if (parsedOptions.error) {
+        return res.status(400).json({ success: false, message: parsedOptions.error });
+      }
+      if (!parsedOptions.options || parsedOptions.options.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'At least one pack price option is required.'
+        });
+      }
+      product.availableQuantities = parsedOptions.options;
+      product.price = parsedOptions.options[0].price;
+      product.priceBasis = 1;
+      product.priceBasisUnit = parsedOptions.options[0].label;
+
+      await product.save();
+
+      return res.status(200).json({
+        success: true,
+        message: `Pack prices for "${product.name}" updated in MongoDB.`,
+        product
+      });
+    }
 
     if (price === undefined || price === null || price === '') {
       return res.status(400).json({ success: false, message: 'Price is required.' });
@@ -479,14 +519,6 @@ export const updateProductPrice = async (req, res, next) => {
     }
     if (parsedPrice === 0) {
       return res.status(400).json({ success: false, message: 'Price must be greater than 0.' });
-    }
-
-    const product = await Product.findById(id);
-    if (!product) {
-      return res.status(404).json({
-        success: false,
-        message: 'Product not found.'
-      });
     }
 
     product.price = parsedPrice;

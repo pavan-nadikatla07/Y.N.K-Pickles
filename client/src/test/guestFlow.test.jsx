@@ -110,6 +110,8 @@ const renderAppAt = async (initialPath = '/') => {
 describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () => {
   let mockAuthUser = null;
   let capturedAdminSaveBody = null;
+  let capturedPricePatchBody = null;
+  let capturedAuthHeaderSeen = null;
   let mockGeocodeDisplayName = 'NH16 Service Road, Tanuku, West Godavari, Andhra Pradesh 534211';
   let mockGeocodeShouldFail = false;
   let mockWhatsAppConfig = { ok: true, status: 200, whatsappNumber: '919988776655', isConfigured: true };
@@ -126,6 +128,8 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     sessionStorage.clear();
     mockAuthUser = null;
     capturedAdminSaveBody = null;
+    capturedPricePatchBody = null;
+    capturedAuthHeaderSeen = null;
     mockGeocodeDisplayName = 'NH16 Service Road, Tanuku, West Godavari, Andhra Pradesh 534211';
     mockGeocodeShouldFail = false;
     mockWhatsAppConfig = { ok: true, status: 200, whatsappNumber: '919988776655', isConfigured: true };
@@ -216,7 +220,38 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
           })
         };
       }
+      if (urlStr.includes('/api/v1/auth/login')) {
+        const body = JSON.parse(options.body || '{}');
+        const id = String(body.identifier || body.phone || '').trim();
+        if (
+          (id === '919876543210' || id === '9876543210' || id === 'admin@ynkpickles.com') &&
+          body.password === 'Admin@123'
+        ) {
+          mockAuthUser = {
+            id: 'admin-1',
+            name: 'Admin YNK',
+            email: 'admin@ynkpickles.com',
+            phone: '919876543210',
+            role: 'admin'
+          };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ success: true, token: 'mock-admin-jwt', user: mockAuthUser })
+          };
+        }
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({ success: false, message: 'Invalid credentials.' })
+        };
+      }
+      if (urlStr.includes('/api/v1/auth/logout')) {
+        mockAuthUser = null;
+        return { ok: true, status: 200, json: async () => ({ success: true }) };
+      }
       if (urlStr.includes('/api/v1/auth/me')) {
+        capturedAuthHeaderSeen = options?.headers?.Authorization || null;
         if (mockAuthUser) {
           return {
             ok: true,
@@ -228,6 +263,43 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
           ok: false,
           status: 401,
           json: async () => ({ success: false, message: 'Authentication required.' })
+        };
+      }
+      if (urlStr.includes('/api/v1/admin/settings/whatsapp')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            setting: { whatsappNumber: '917989057316', updatedAt: new Date().toISOString() }
+          })
+        };
+      }
+      if (urlStr.includes('/api/v1/admin/settings/email')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            settings: {
+              senderEmail: 'admin@ynkpickles.com',
+              senderName: 'Y.N.K Pickles',
+              host: 'smtp.example.com',
+              port: 587,
+              secure: false,
+              user: 'smtpuser',
+              hasPassword: true,
+              isConfigured: true
+            }
+          })
+        };
+      }
+      if (urlStr.includes('/api/v1/admin/products/p1/price')) {
+        capturedPricePatchBody = JSON.parse(options.body || '{}');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, product: MOCK_PRODUCTS[0] })
         };
       }
       if (urlStr.includes('/api/v1/admin/stats')) {
@@ -1070,6 +1142,91 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     expect(savedOptions).toHaveLength(3);
 
     await editView.unmount();
+  });
+
+  it('handles admin login (valid & invalid), session persistence across refresh, multi-pack quick price edit, settings & logout', async () => {
+    const loginView = await renderAppAt('/admin/login');
+    const setField = async (selector, val) => {
+      const el = loginView.container.querySelector(selector);
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      await act(async () => {
+        setter.call(el, val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+
+    // 1. Invalid password shows explicit error alert & stays on login
+    await setField('#admin-identifier', '9876543210');
+    await setField('#admin-password', 'WrongPass');
+    await act(async () => {
+      loginView.container
+        .querySelector('form')
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushTimersAndPromises();
+    expect(loginView.container.querySelector('[data-testid="admin-login-error"]').textContent).toContain(
+      'Invalid credentials'
+    );
+
+    // 2. Valid login via email -> saves session token & enters Operations Command Center
+    await setField('#admin-identifier', 'admin@ynkpickles.com');
+    await setField('#admin-password', 'Admin@123');
+    await act(async () => {
+      loginView.container
+        .querySelector('form')
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushTimersAndPromises();
+
+    expect(sessionStorage.getItem('ynk_admin_session_token')).toBe('mock-admin-jwt');
+    expect(loginView.container.textContent).toContain('Operations Command Center');
+    expect(loginView.container.textContent).toContain('Total Catalog');
+
+    // 3. Open multi-pack Quick Price Edit modal from Dashboard and update 500 g pack price
+    const editPriceBtn = Array.from(loginView.container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Edit Price')
+    );
+    await act(async () => {
+      editPriceBtn.click();
+    });
+    const pack500Input = loginView.container.querySelector('input[aria-label="Price for 500 g"]');
+    expect(pack500Input).not.toBeNull();
+    const inputSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await act(async () => {
+      inputSetter.call(pack500Input, '165');
+      pack500Input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const savePriceBtn = Array.from(loginView.container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Save Changes')
+    );
+    await act(async () => {
+      savePriceBtn.closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushTimersAndPromises();
+
+    expect(capturedPricePatchBody?.availableQuantities?.[1]).toMatchObject({
+      label: '500 g',
+      price: 165
+    });
+
+    // 4. Simulate page refresh on /admin/dashboard -> Bearer token persists session cleanly
+    await loginView.unmount();
+    const refreshView = await renderAppAt('/admin/dashboard');
+    expect(capturedAuthHeaderSeen).toBe('Bearer mock-admin-jwt');
+    expect(refreshView.container.textContent).toContain('Operations Command Center');
+
+    // 5. Logout clears session token & redirects to Admin Login
+    const logoutBtn = Array.from(refreshView.container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Admin Logout')
+    );
+    await act(async () => {
+      logoutBtn.click();
+    });
+    await flushTimersAndPromises();
+    expect(sessionStorage.getItem('ynk_admin_session_token')).toBeNull();
+    expect(refreshView.container.textContent).toContain('YNK Operations');
+
+    await refreshView.unmount();
   });
 
   it('handles restricted localStorage cleanly without blank white pages', () => {

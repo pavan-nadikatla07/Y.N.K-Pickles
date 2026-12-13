@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { api } from '../../services/api.js';
+import { api, resolveAssetUrl } from '../../services/api.js';
 import { useToast } from '../../context/ToastContext.jsx';
 import {
   Layers,
@@ -261,8 +261,13 @@ export const AdminStockPage = () => {
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <img
-                      src={product.imageUrl}
+                      src={resolveAssetUrl(product.imageUrl)}
                       alt={product.name}
+                      onError={(e) => {
+                        e.currentTarget.onerror = null;
+                        e.currentTarget.src =
+                          'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?auto=format&fit=crop&w=400&q=80';
+                      }}
                       className="w-14 h-14 rounded-2xl object-cover bg-stone-100 border border-stone-200 shrink-0 shadow-2xs"
                     />
                     <div className="min-w-0">
@@ -372,6 +377,7 @@ export const AdminStockPage = () => {
                       <input
                         type="number"
                         min="0"
+                        step="any"
                         value={currentVal !== undefined ? currentVal : ''}
                         onChange={(e) => handleStockChange(product._id, e.target.value)}
                         className="w-24 px-3 py-1.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"

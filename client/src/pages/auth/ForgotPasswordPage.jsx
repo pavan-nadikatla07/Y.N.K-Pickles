@@ -437,10 +437,14 @@ export const ForgotPasswordPage = () => {
             <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mx-auto mb-4">
               <CheckCircle2 className="w-8 h-8" />
             </div>
-            <h2 className="text-2xl font-display font-black text-gray-900 mb-2">
+            <h2
+              className={`text-2xl font-display font-black mb-2 ${
+                isAdmin ? 'text-white' : 'text-gray-900'
+              }`}
+            >
               Password Reset Complete!
             </h2>
-            <p className="text-xs text-gray-500 mb-6 leading-relaxed">
+            <p className={`text-xs mb-6 leading-relaxed ${isAdmin ? 'text-stone-400' : 'text-gray-500'}`}>
               Your password has been securely updated. You can now log in with your new credentials.
             </p>
             <button

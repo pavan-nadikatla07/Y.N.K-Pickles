@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
-import { api } from '../../services/api.js';
+import { api, resolveAssetUrl } from '../../services/api.js';
 import { useToast } from '../../context/ToastContext.jsx';
 import {
   Upload,
@@ -358,7 +358,7 @@ export const AdminProductFormPage = () => {
             <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 p-4 rounded-2xl bg-stone-50 border border-stone-200">
               {imagePreview ? (
                 <img
-                  src={imagePreview}
+                  src={resolveAssetUrl(imagePreview)}
                   alt="Preview"
                   className="w-24 h-24 rounded-2xl object-cover bg-stone-100 border border-stone-300 shrink-0 shadow-sm"
                 />

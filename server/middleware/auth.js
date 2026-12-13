@@ -19,15 +19,25 @@ export const signToken = (user) => {
   );
 };
 
+const isHttpsRequest = (res) => {
+  if (process.env.NODE_ENV === 'production') return true;
+  const req = res?.req;
+  if (!req) return false;
+  if (req.secure) return true;
+  const proto = String(req.headers?.['x-forwarded-proto'] || '').toLowerCase();
+  return proto.split(',')[0].trim() === 'https';
+};
+
 /**
  * Sets auth cookie on response
  */
 export const setAuthCookie = (res, token) => {
-  const isProduction = process.env.NODE_ENV === 'production';
+  const isHttps = isHttpsRequest(res);
   res.cookie(TOKEN_COOKIE_NAME, token, {
     httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax',
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    path: '/',
     maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
   });
 };
@@ -36,11 +46,12 @@ export const setAuthCookie = (res, token) => {
  * Clears auth cookie on logout
  */
 export const clearAuthCookie = (res) => {
-  const isProduction = process.env.NODE_ENV === 'production';
+  const isHttps = isHttpsRequest(res);
   res.clearCookie(TOKEN_COOKIE_NAME, {
     httpOnly: true,
-    secure: isProduction,
-    sameSite: isProduction ? 'none' : 'lax'
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    path: '/'
   });
 };
 

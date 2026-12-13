@@ -44,6 +44,14 @@ export const errorHandler = (err, req, res, next) => {
     });
   }
 
+  // Handle Mongoose invalid ObjectId / CastError
+  if (err.name === 'CastError') {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid identifier format provided.'
+    });
+  }
+
   // Handle Mongoose Validation Error
   if (err.name === 'ValidationError') {
     const messages = Object.values(err.errors).map((val) => val.message);

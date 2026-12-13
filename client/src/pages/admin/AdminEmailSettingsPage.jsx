@@ -134,22 +134,22 @@ export const AdminEmailSettingsPage = () => {
       {/* Page Title */}
       <div>
         <div className="flex items-center gap-2">
-          <h1 className="text-2xl font-display font-black text-white tracking-tight">
-            Email & SMTP Configuration
+          <h1 className="text-2xl font-display font-black text-stone-900 tracking-tight">
+            Email &amp; SMTP Configuration
           </h1>
           {settings.isConfigured ? (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 uppercase">
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200 uppercase">
               <CheckCircle2 className="w-3 h-3" />
               Configured
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500/20 text-amber-400 border border-amber-500/30 uppercase">
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200 uppercase">
               <AlertCircle className="w-3 h-3" />
               Unconfigured
             </span>
           )}
         </div>
-        <p className="text-xs text-stone-400 mt-1">
+        <p className="text-xs text-stone-500 mt-1">
           Configure the official outgoing mail server used to dispatch customer verification codes and admin password resets.
         </p>
       </div>

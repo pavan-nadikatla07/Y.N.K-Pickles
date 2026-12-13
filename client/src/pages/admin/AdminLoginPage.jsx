@@ -1,22 +1,31 @@
 import React, { useState } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
+import { useNavigate, Link, Navigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useToast } from '../../context/ToastContext.jsx';
-import { ShieldCheck, Lock, Phone, ArrowRight, Sparkles, ChevronLeft } from 'lucide-react';
+import { ShieldCheck, Lock, Phone, ArrowRight, ChevronLeft, AlertCircle } from 'lucide-react';
 
 export const AdminLoginPage = () => {
-  const { login } = useAuth();
+  const { login, logout, isAuthenticated, isAdmin, loading: authLoading } = useAuth();
   const { success, error } = useToast();
   const navigate = useNavigate();
 
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loginError, setLoginError] = useState('');
+
+  if (!authLoading && isAuthenticated && isAdmin) {
+    return <Navigate to="/admin/dashboard" replace />;
+  }
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    setLoginError('');
+
     if (!phone.trim() || !password) {
-      error('Administrator phone number and password are required.');
+      const msg = 'Administrator phone number or email and password are required.';
+      setLoginError(msg);
+      error(msg);
       return;
     }
 
@@ -24,14 +33,18 @@ export const AdminLoginPage = () => {
       setLoading(true);
       const user = await login(phone, password);
       if (user.role !== 'admin') {
-        error('Access denied. Administrator privileges required.');
-        navigate('/');
+        await logout();
+        const msg = 'Access denied. Administrator privileges required.';
+        setLoginError(msg);
+        error(msg);
         return;
       }
       success('Welcome to YNK Pickles Operations Command Center.');
       navigate('/admin/dashboard');
     } catch (err) {
-      error(err.message || 'Authentication failed. Please verify admin credentials.');
+      const msg = err.message || 'Authentication failed. Please verify admin credentials.';
+      setLoginError(msg);
+      error(msg);
     } finally {
       setLoading(false);
     }
@@ -72,18 +85,37 @@ export const AdminLoginPage = () => {
           </div>
 
           {/* Form */}
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form onSubmit={handleSubmit} noValidate className="space-y-4">
+            {loginError && (
+              <div
+                role="alert"
+                data-testid="admin-login-error"
+                className="p-3 rounded-xl bg-red-950/70 border border-red-500/40 text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{loginError}</span>
+              </div>
+            )}
+
             <div>
-              <label className="block text-xs font-bold text-stone-300 uppercase tracking-wider mb-1.5">
-                Administrator Phone
+              <label
+                htmlFor="admin-identifier"
+                className="block text-xs font-bold text-stone-300 uppercase tracking-wider mb-1.5"
+              >
+                Administrator Phone or Email
               </label>
               <div className="relative">
                 <Phone className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-stone-400" />
                 <input
-                  type="tel"
+                  id="admin-identifier"
+                  type="text"
+                  autoComplete="username"
                   value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="e.g. 919876543210"
+                  onChange={(e) => {
+                    setPhone(e.target.value);
+                    if (loginError) setLoginError('');
+                  }}
+                  placeholder="e.g. 919876543210 or admin@ynkpickles.com"
                   required
                   autoFocus
                   className="w-full pl-10 pr-4 py-3 rounded-xl bg-stone-950 border border-stone-700 text-sm font-mono text-white placeholder-stone-500 focus:outline-none focus:ring-2 focus:ring-amber-500 transition"
@@ -93,7 +125,10 @@ export const AdminLoginPage = () => {
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="block text-xs font-bold text-stone-300 uppercase tracking-wider">
+                <label
+                  htmlFor="admin-password"
+                  className="block text-xs font-bold text-stone-300 uppercase tracking-wider"
+                >
                   Security Password
                 </label>
                 <Link
@@ -106,9 +141,14 @@ export const AdminLoginPage = () => {
               <div className="relative">
                 <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-stone-400" />
                 <input
+                  id="admin-password"
                   type="password"
+                  autoComplete="current-password"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (loginError) setLoginError('');
+                  }}
                   placeholder="••••••••••••"
                   required
                   className="w-full pl-10 pr-4 py-3 rounded-xl bg-stone-950 border border-stone-700 text-sm text-white placeholder-stone-500 focus:outline-none focus:ring-2 focus:ring-amber-500 transition"

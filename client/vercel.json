@@ -10,6 +10,10 @@
       "destination": "https://y-n-k-pickles.onrender.com/api/v1/$1"
     },
     {
+      "source": "/uploads/(.*)",
+      "destination": "https://y-n-k-pickles.onrender.com/uploads/$1"
+    },
+    {
       "source": "/(.*)",
       "destination": "/index.html"
     }

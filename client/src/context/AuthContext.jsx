@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { api } from '../services/api.js';
+import { api, setAdminSessionToken, clearAdminSessionToken } from '../services/api.js';
 
 const AuthContext = createContext(null);
 
@@ -9,7 +9,23 @@ export const AuthProvider = ({ children }) => {
 
   const checkAuth = useCallback(async () => {
     try {
-      const data = await api.getMe();
+      let data;
+      try {
+        data = await api.getMe();
+      } catch (firstErr) {
+        const isTransient =
+          firstErr?.status === 502 ||
+          firstErr?.status === 503 ||
+          firstErr?.status === 504 ||
+          firstErr?.name === 'TypeError';
+        if (isTransient) {
+          await new Promise((r) => setTimeout(r, 250));
+          data = await api.getMe();
+        } else {
+          throw firstErr;
+        }
+      }
+
       if (data.success && data.user) {
         setUser(data.user);
       } else {
@@ -26,9 +42,15 @@ export const AuthProvider = ({ children }) => {
     checkAuth();
   }, [checkAuth]);
 
-  const login = async (phone, password) => {
-    const data = await api.login({ phone, password });
+  const login = async (identifier, password) => {
+    const cleanId = String(identifier || '').trim();
+    const data = await api.login({ identifier: cleanId, phone: cleanId, password });
     if (data.success && data.user) {
+      if (data.user.role === 'admin' && data.token) {
+        setAdminSessionToken(data.token);
+      } else {
+        clearAdminSessionToken();
+      }
       setUser(data.user);
       return data.user;
     }
@@ -36,6 +58,7 @@ export const AuthProvider = ({ children }) => {
   };
 
   const logout = async () => {
+    clearAdminSessionToken();
     try {
       await api.logout();
     } catch {

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import { api } from '../../services/api.js';
+import { api, resolveAssetUrl } from '../../services/api.js';
 import { useToast } from '../../context/ToastContext.jsx';
 import {
   ShieldCheck,
@@ -34,9 +34,11 @@ export const AdminDashboardPage = () => {
   });
   const [recentProducts, setRecentProducts] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState('');
 
   // Quick Price Edit Modal state
   const [quickEditProduct, setQuickEditProduct] = useState(null);
+  const [editPackOptions, setEditPackOptions] = useState([]);
   const [newPrice, setNewPrice] = useState('');
   const [newBasis, setNewBasis] = useState('1');
   const [newBasisUnit, setNewBasisUnit] = useState('1kg');
@@ -45,6 +47,7 @@ export const AdminDashboardPage = () => {
   const fetchDashboardData = async () => {
     try {
       setLoading(true);
+      setFetchError('');
       const [statsRes, productsRes] = await Promise.all([
         api.getAdminStats(),
         api.getAdminProducts('?limit=6')
@@ -57,7 +60,9 @@ export const AdminDashboardPage = () => {
         setRecentProducts(productsRes.products);
       }
     } catch (err) {
-      error(err.message || 'Failed to load dashboard data from database.');
+      const msg = err.message || 'Failed to load dashboard data from database.';
+      setFetchError(msg);
+      error(msg);
     } finally {
       setLoading(false);
     }
@@ -70,7 +75,18 @@ export const AdminDashboardPage = () => {
   // Open Quick Edit Price Modal
   const openQuickPriceModal = (product) => {
     setQuickEditProduct(product);
-    setNewPrice(product.price.toString());
+    if (Array.isArray(product.availableQuantities) && product.availableQuantities.length > 0) {
+      setEditPackOptions(
+        product.availableQuantities.map((opt) => ({
+          _id: opt._id,
+          label: opt.label || '',
+          price: opt.price !== undefined ? String(opt.price) : ''
+        }))
+      );
+    } else {
+      setEditPackOptions([]);
+    }
+    setNewPrice((product.price ?? '').toString());
     setNewBasis((product.priceBasis || 1).toString());
     setNewBasisUnit(product.priceBasisUnit || (product.measurementUnit === 'kg' ? '1kg' : product.measurementUnit === 'g' ? '100g' : 'piece'));
   };
@@ -80,28 +96,48 @@ export const AdminDashboardPage = () => {
     e.preventDefault();
     if (!quickEditProduct) return;
 
-    const parsedPrice = parseFloat(newPrice);
-    if (isNaN(parsedPrice) || parsedPrice <= 0) {
-      error('Price must be a valid positive number greater than 0.');
-      return;
-    }
-
-    const parsedBasis = parseFloat(newBasis);
-    if (isNaN(parsedBasis) || parsedBasis <= 0) {
-      error('Price basis quantity must be greater than 0.');
-      return;
-    }
-
     try {
       setUpdatingPrice(true);
-      const res = await api.updateProductPrice(quickEditProduct._id, {
-        price: parsedPrice,
-        priceBasis: parsedBasis,
-        priceBasisUnit: newBasisUnit.trim()
-      });
+      let res;
 
-      if (res.success) {
-        success(`Price updated to ₹${parsedPrice} per ${newBasisUnit.trim()}! Saved to MongoDB.`);
+      if (editPackOptions.length > 0) {
+        const cleaned = [];
+        for (const opt of editPackOptions) {
+          const label = String(opt.label || '').trim();
+          const parsedOptPrice = parseFloat(opt.price);
+          if (!label || isNaN(parsedOptPrice) || parsedOptPrice <= 0) {
+            error(`Please enter a valid positive price for "${label || 'pack option'}".`);
+            return;
+          }
+          const entry = { label, price: Math.round(parsedOptPrice * 100) / 100 };
+          if (opt._id) entry._id = opt._id;
+          cleaned.push(entry);
+        }
+        res = await api.updateProductPrice(quickEditProduct._id, {
+          availableQuantities: cleaned
+        });
+      } else {
+        const parsedPrice = parseFloat(newPrice);
+        if (isNaN(parsedPrice) || parsedPrice <= 0) {
+          error('Price must be a valid positive number greater than 0.');
+          return;
+        }
+
+        const parsedBasis = parseFloat(newBasis);
+        if (isNaN(parsedBasis) || parsedBasis <= 0) {
+          error('Price basis quantity must be greater than 0.');
+          return;
+        }
+
+        res = await api.updateProductPrice(quickEditProduct._id, {
+          price: parsedPrice,
+          priceBasis: parsedBasis,
+          priceBasisUnit: newBasisUnit.trim()
+        });
+      }
+
+      if (res?.success) {
+        success(`Prices for "${quickEditProduct.name}" saved to MongoDB!`);
         setQuickEditProduct(null);
         fetchDashboardData();
       }
@@ -115,6 +151,22 @@ export const AdminDashboardPage = () => {
   return (
     <div className="space-y-6">
       {/* Top Banner (Agrinex Operations Command Center Pattern) */}
+      {fetchError && (
+        <div
+          role="alert"
+          className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-between gap-3 text-xs text-red-800"
+        >
+          <span className="font-semibold">{fetchError}</span>
+          <button
+            type="button"
+            onClick={fetchDashboardData}
+            className="px-3 py-1.5 rounded-xl bg-white border border-red-200 font-bold hover:bg-red-100 transition shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       <div className="p-6 rounded-3xl bg-gradient-to-r from-stone-950 via-amber-950 to-stone-900 text-white shadow-xl border border-stone-800 relative overflow-hidden">
         <div className="absolute top-0 right-0 w-96 h-96 bg-amber-500/10 rounded-full blur-3xl pointer-events-none"></div>
 
@@ -404,8 +456,13 @@ export const AdminDashboardPage = () => {
                       <td className="py-3.5 px-4 sm:px-6">
                         <div className="flex items-center gap-3">
                           <img
-                            src={p.imageUrl}
+                            src={resolveAssetUrl(p.imageUrl)}
                             alt={p.name}
+                            onError={(e) => {
+                              e.currentTarget.onerror = null;
+                              e.currentTarget.src =
+                                'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?auto=format&fit=crop&w=400&q=80';
+                            }}
                             className="w-10 h-10 rounded-xl object-cover bg-stone-100 border border-stone-200 shrink-0"
                           />
                           <div className="min-w-0">
@@ -529,8 +586,13 @@ export const AdminDashboardPage = () => {
             {/* Product Summary Tag */}
             <div className="p-3 rounded-2xl bg-amber-50/80 border border-amber-200/80 flex items-center gap-3">
               <img
-                src={quickEditProduct.imageUrl}
+                src={resolveAssetUrl(quickEditProduct.imageUrl)}
                 alt={quickEditProduct.name}
+                onError={(e) => {
+                  e.currentTarget.onerror = null;
+                  e.currentTarget.src =
+                    'https://images.unsplash.com/photo-1589301760014-d929f3979dbc?auto=format&fit=crop&w=400&q=80';
+                }}
                 className="w-12 h-12 rounded-xl object-cover bg-stone-100 border border-amber-200 shrink-0"
               />
               <div className="min-w-0">
@@ -538,79 +600,119 @@ export const AdminDashboardPage = () => {
                   {quickEditProduct.name}
                 </h4>
                 <p className="text-[11px] text-amber-900 mt-0.5">
-                  Current Price: <strong>{formatCurrency(quickEditProduct.price)}</strong> per{' '}
-                  {quickEditProduct.priceBasisUnit || quickEditProduct.measurementUnit}
+                  {editPackOptions.length > 0
+                    ? `${editPackOptions.length} configured pack options`
+                    : `Current Price: ${formatCurrency(quickEditProduct.price)} per ${
+                        quickEditProduct.priceBasisUnit || quickEditProduct.measurementUnit
+                      }`}
                 </p>
               </div>
             </div>
 
             {/* Price Edit Form */}
             <form onSubmit={handleSavePrice} className="space-y-4 pt-1">
-              <div>
-                <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
-                  New Price (₹ INR) *
-                </label>
-                <div className="relative">
-                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 font-bold text-sm">
-                    ₹
-                  </span>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    value={newPrice}
-                    onChange={(e) => setNewPrice(e.target.value)}
-                    placeholder="e.g. 350"
-                    required
-                    autoFocus
-                    className="w-full pl-8 pr-4 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-sm font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
-                  />
+              {editPackOptions.length > 0 ? (
+                <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+                  {editPackOptions.map((opt, idx) => (
+                    <div
+                      key={opt._id || idx}
+                      className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-stone-50 border border-stone-200"
+                    >
+                      <span className="text-xs font-extrabold text-stone-800">{opt.label}</span>
+                      <div className="relative w-32">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400 font-bold text-xs">
+                          ₹
+                        </span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={opt.price}
+                          onChange={(e) =>
+                            setEditPackOptions((prev) =>
+                              prev.map((row, rIdx) =>
+                                rIdx === idx ? { ...row, price: e.target.value } : row
+                              )
+                            )
+                          }
+                          required
+                          aria-label={`Price for ${opt.label}`}
+                          className="w-full pl-7 pr-2.5 py-1.5 rounded-lg bg-white border border-stone-200 text-xs font-bold font-mono text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                      </div>
+                    </div>
+                  ))}
                 </div>
-                <p className="text-[11px] text-stone-400 mt-1">
-                  Enter positive price. Example: change from 300 to 350.
-                </p>
-              </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
+                      New Price (₹ INR) *
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-stone-400 font-bold text-sm">
+                        ₹
+                      </span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        value={newPrice}
+                        onChange={(e) => setNewPrice(e.target.value)}
+                        placeholder="e.g. 350"
+                        required
+                        autoFocus
+                        className="w-full pl-8 pr-4 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-sm font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500 font-mono"
+                      />
+                    </div>
+                    <p className="text-[11px] text-stone-400 mt-1">
+                      Enter positive price. Example: change from 300 to 350.
+                    </p>
+                  </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
-                    Basis Quantity *
-                  </label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={newBasis}
-                    onChange={(e) => setNewBasis(e.target.value)}
-                    placeholder="e.g. 1 or 100"
-                    required
-                    className="w-full px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
+                        Basis Quantity *
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0.01"
+                        value={newBasis}
+                        onChange={(e) => setNewBasis(e.target.value)}
+                        placeholder="e.g. 1 or 100"
+                        required
+                        className="w-full px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
-                    Basis Unit Label *
-                  </label>
-                  <input
-                    type="text"
-                    value={newBasisUnit}
-                    onChange={(e) => setNewBasisUnit(e.target.value)}
-                    placeholder="e.g. 1kg, 100g, piece"
-                    required
-                    className="w-full px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-              </div>
+                    <div>
+                      <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
+                        Basis Unit Label *
+                      </label>
+                      <input
+                        type="text"
+                        value={newBasisUnit}
+                        onChange={(e) => setNewBasisUnit(e.target.value)}
+                        placeholder="e.g. 1kg, 100g, piece"
+                        required
+                        className="w-full px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
+                  </div>
 
-              {/* Live Preview Box */}
-              <div className="p-3 rounded-xl bg-stone-100 border border-stone-200 text-stone-700 text-xs">
-                <span className="text-[10px] uppercase font-bold text-stone-400 block mb-0.5">
-                  Marketplace Display Preview
-                </span>
-                <span className="font-extrabold text-stone-900 text-sm">
-                  {formatCurrency(parseFloat(newPrice) || 0)} per {newBasisUnit || quickEditProduct.measurementUnit}
-                </span>
-              </div>
+                  {/* Live Preview Box */}
+                  <div className="p-3 rounded-xl bg-stone-100 border border-stone-200 text-stone-700 text-xs">
+                    <span className="text-[10px] uppercase font-bold text-stone-400 block mb-0.5">
+                      Marketplace Display Preview
+                    </span>
+                    <span className="font-extrabold text-stone-900 text-sm">
+                      {formatCurrency(parseFloat(newPrice) || 0)} per {newBasisUnit || quickEditProduct.measurementUnit}
+                    </span>
+                  </div>
+                </>
+              )}
 
               {/* Actions */}
               <div className="flex items-center justify-end gap-2.5 pt-2">

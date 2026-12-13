@@ -16,6 +16,9 @@ import { errorHandler } from './middleware/errorHandler.js';
 
 const app = express();
 
+// Trust Vercel & Render reverse proxies for HTTPS detection & rate limiting
+app.set('trust proxy', 1);
+
 // Security HTTP headers
 app.use(
   helmet({
@@ -23,22 +26,44 @@ app.use(
   })
 );
 
-// CORS configuration supporting credentials (cookies)
-const allowedOrigins = [
-  process.env.CLIENT_URL || 'http://localhost:5173',
+const normalizeOrigin = (val) =>
+  typeof val === 'string' ? val.trim().replace(/\/+$/, '') : '';
+
+// CORS configuration supporting credentials (cookies), Vercel proxy/direct origins, and localhost
+const configuredOrigins = [process.env.CLIENT_URL, process.env.ALLOWED_ORIGINS]
+  .filter(Boolean)
+  .flatMap((v) => v.split(','))
+  .map(normalizeOrigin)
+  .filter(Boolean);
+
+const allowedOrigins = new Set([
+  'https://y-n-k-pickles.vercel.app',
+  'https://y-n-k-pickles.onrender.com',
   'http://localhost:5173',
   'http://localhost:3000',
-  'http://127.0.0.1:5173'
-];
+  'http://127.0.0.1:5173',
+  ...configuredOrigins
+]);
+
+const isAllowedOrigin = (origin) => {
+  const clean = normalizeOrigin(origin);
+  if (allowedOrigins.has(clean)) return true;
+  if (/^https:\/\/y-n-k-pickles(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(clean)) {
+    return true;
+  }
+  return false;
+};
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests with no origin (like mobile apps, curl, or same-origin)
-      if (!origin || allowedOrigins.includes(origin)) {
+      // Allow requests with no origin (mobile apps, curl, health checks, or same-origin)
+      if (!origin || isAllowedOrigin(origin)) {
         return callback(null, true);
       }
-      return callback(new Error(`Origin ${origin} not allowed by CORS`));
+      const corsErr = new Error(`Origin ${origin} not allowed by CORS`);
+      corsErr.statusCode = 403;
+      return callback(corsErr);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
