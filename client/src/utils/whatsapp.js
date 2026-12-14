@@ -56,39 +56,24 @@ export const buildWhatsAppOrderMessage = ({
     })
     .join('\n\n');
 
-  let totalSection = '';
-  const itemsSubtotalVal = subtotal !== undefined ? Number(subtotal) : Number(grandTotal);
-  if (logistics) {
-    const computedFinalTotal =
-      finalTotal !== undefined
-        ? finalTotal
-        : itemsSubtotalVal + (logistics.logisticsCharge || 0);
+  const itemsSubtotalVal =
+    subtotal !== undefined ? Number(subtotal) : Number(grandTotal);
 
-    let logisticsLine = '';
-    if (logistics.isInside) {
-      logisticsLine = 'Delivery Charges: FREE DELIVERY (Inside Tanuku Circle)';
-    } else {
-      const dist = logistics.distanceKm ?? 0;
-      const rate = logistics.ratePerKm ?? 10;
-      const charge = logistics.logisticsCharge ?? Math.round(dist * rate);
-      logisticsLine = `Delivery Charges: ${formatCurrency(charge)} (${dist} km road distance outside Tanuku Circle @ ₹${rate}/km)`;
-    }
+  const isInsideTanuku = Boolean(logistics && logistics.isInside === true);
+  const deliveryChargeLine = isInsideTanuku
+    ? 'Delivery Charges: FREE DELIVERY (Inside Tanuku Circle)'
+    : 'Delivery Charges: To be communicated by the store';
 
-    totalSection = [
-      '',
-      `Total Product Amount: ${formatCurrency(itemsSubtotalVal)}`,
-      logisticsLine,
-      `Grand Total: ${formatCurrency(computedFinalTotal)}`
-    ].join('\n');
-  } else {
-    const payableTotal = finalTotal !== undefined ? finalTotal : grandTotal;
-    totalSection = [
-      '',
-      `Total Product Amount: ${formatCurrency(itemsSubtotalVal)}`,
-      'Delivery Charges: Confirmed on WhatsApp (Free inside Tanuku Circle; ₹10/km outside)',
-      `Grand Total: ${formatCurrency(payableTotal)}`
-    ].join('\n');
-  }
+  const totalSection = [
+    '',
+    `Product Subtotal: ${formatCurrency(itemsSubtotalVal)}`,
+    deliveryChargeLine,
+    ...(isInsideTanuku
+      ? []
+      : [
+          'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.'
+        ])
+  ].join('\n');
 
   let locationSection = '';
   if (

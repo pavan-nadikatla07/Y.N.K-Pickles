@@ -33,6 +33,9 @@ import {
 } from '../../utils/googleMapsLoader.js';
 import { isValidCustomerPhone } from '../../utils/cart.js';
 
+const OUTSIDE_TANUKU_DELIVERY_NOTE =
+  'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.';
+
 export const CheckoutPage = () => {
   const { cart, itemCount, grandTotal, hasIssues, issues, clearCart, refreshCart } = useCart();
   const { error: toastError, success: toastSuccess } = useToast();
@@ -50,13 +53,13 @@ export const CheckoutPage = () => {
   const [orderNotes, setOrderNotes] = useState('');
   const [fieldErrors, setFieldErrors] = useState({});
 
-  // Delivery Address Mode & Verification State (GPS is primary; manual is secondary fallback)
+  // Delivery Address Mode (GPS is primary; manual entry shares the same deliveryAddress field)
   const [addressMode, setAddressMode] = useState('none'); // none | gps | manual
-  const [addressConfirmed, setAddressConfirmed] = useState(false);
-  const [isEditingAddress, setIsEditingAddress] = useState(false);
+  const addressInputRef = useRef(null);
 
   // Live GPS Coordinates, Reverse Geocoding & Tanuku Circle Logistics Quote
   const gpsRequestIdRef = useRef(0);
+  const gpsLocatingRef = useRef(false);
   const userInteractedWithAddressRef = useRef(false);
   const inFlightLogisticsRef = useRef(null);
   const isSubmittingRef = useRef(false);
@@ -151,15 +154,16 @@ export const CheckoutPage = () => {
         const resolvedAddr = geocoded.formattedAddress.trim();
         setGpsResolvedAddress(resolvedAddr);
         setDeliveryAddress(resolvedAddr);
-        setIsEditingAddress(false);
         setGpsWarning('');
+        setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
       } else {
         // Never use a fake or guessed address if geocoding fails
         setGpsResolvedAddress('');
-        setDeliveryAddress('');
-        setIsEditingAddress(true);
+        if (!userInteractedWithAddressRef.current) {
+          setDeliveryAddress('');
+        }
         setGpsWarning(
-          'GPS coordinates captured, but automatic address lookup failed. Please type your house/street address below and confirm.'
+          'GPS coordinates captured, but automatic street address lookup failed. Please enter your delivery address manually below.'
         );
       }
       setResolvingAddress(false);
@@ -177,6 +181,7 @@ export const CheckoutPage = () => {
 
   const applyGpsFailure = (err, reqId) => {
     if (reqId !== gpsRequestIdRef.current) return;
+    gpsLocatingRef.current = false;
     let msg =
       'GPS location is currently unavailable on your device. Please enter your delivery address manually.';
     if (err && (err.code === 1 || err.code === err.PERMISSION_DENIED)) {
@@ -197,19 +202,16 @@ export const CheckoutPage = () => {
     setGpsError(msg);
   };
 
-  // Primary Address Option: Fast two-stage Live GPS Detection (explicit customer click only)
+  // Primary Address Option: Optimized Live GPS Detection (explicit customer click only)
   const handleDetectGps = () => {
-    if (gpsStatus === 'locating') return;
+    if (gpsLocatingRef.current || gpsStatus === 'locating') return;
 
+    gpsLocatingRef.current = true;
     const reqId = ++gpsRequestIdRef.current;
     userInteractedWithAddressRef.current = false;
     inFlightLogisticsRef.current = null;
 
-    // Keep GPS and manual addresses completely separate
     setAddressMode('gps');
-    setAddressConfirmed(false);
-    setIsEditingAddress(false);
-    setDeliveryAddress('');
     setGpsCoords(null);
     setGpsResolvedAddress('');
     setResolvingAddress(false);
@@ -221,9 +223,10 @@ export const CheckoutPage = () => {
     setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
 
     if (!navigator.geolocation) {
+      gpsLocatingRef.current = false;
       setGpsStatus('error');
       setGpsError(
-        'Your browser or device does not support GPS location. Please enter your delivery address manually.'
+        'Your browser or device does not support GPS location. Please enter your delivery address manually below.'
       );
       return;
     }
@@ -244,10 +247,33 @@ export const CheckoutPage = () => {
       const lat = position.coords.latitude;
       const lng = position.coords.longitude;
       const accuracy = typeof position.coords.accuracy === 'number' ? position.coords.accuracy : null;
-      const ageMs = position.timestamp ? Math.max(0, Date.now() - position.timestamp) : 0;
-      const needsFreshRefinement =
-        !isRefinement && (ageMs > 15000 || (accuracy !== null && accuracy > 150));
+      const ageMs =
+        typeof position.timestamp === 'number' && position.timestamp > 0
+          ? Math.max(0, Date.now() - position.timestamp)
+          : 0;
 
+      // Never treat a stale (>30s) or very coarse (>1km) fix as a verified current address
+      const isStaleOrUnverified =
+        !isRefinement && (ageMs > 30000 || (accuracy !== null && accuracy > 1000));
+
+      if (isStaleOrUnverified) {
+        setGpsRefining(true);
+        navigator.geolocation.getCurrentPosition(
+          (freshPos) => handlePositionSuccess(freshPos, true),
+          (freshErr) => applyGpsFailure(freshErr, reqId),
+          {
+            enableHighAccuracy: true,
+            timeout: 5000,
+            maximumAge: 0
+          }
+        );
+        return;
+      }
+
+      const shouldRefineAccuracy =
+        !isRefinement && accuracy !== null && accuracy > 150 && accuracy <= 1000;
+
+      gpsLocatingRef.current = false;
       setGpsCoords({ lat, lng });
       setGpsStatus('success');
       if (isRefinement) {
@@ -256,9 +282,8 @@ export const CheckoutPage = () => {
 
       resolveGpsCoordinatesAsync(lat, lng, reqId, isRefinement);
 
-      // If initial fix came from an older browser cache or coarse cell tower, fetch a fresh
-      // high-accuracy GPS update in the background without blocking the UI
-      if (needsFreshRefinement) {
+      // Quietly improve coarse fix in background without blocking the user
+      if (shouldRefineAccuracy) {
         setGpsRefining(true);
         navigator.geolocation.getCurrentPosition(
           (freshPos) => {
@@ -278,14 +303,14 @@ export const CheckoutPage = () => {
           },
           {
             enableHighAccuracy: true,
-            timeout: 6000,
+            timeout: 5000,
             maximumAge: 0
           }
         );
       }
     };
 
-    // Stage 1: Fast cached/network-assisted location (<1s typical response)
+    // Stage 1: Fast recent-cache or network-assisted position check (bounded 4s timeout, max 30s cache)
     navigator.geolocation.getCurrentPosition(
       (pos) => handlePositionSuccess(pos, false),
       (err) => {
@@ -297,25 +322,26 @@ export const CheckoutPage = () => {
         }
         // Stage 2: High-accuracy fallback if fast fix unavailable/timed out
         navigator.geolocation.getCurrentPosition(
-          (pos2) => handlePositionSuccess(pos2, false),
+          (pos2) => handlePositionSuccess(pos2, true),
           (err2) => applyGpsFailure(err2, reqId),
           {
             enableHighAccuracy: true,
-            timeout: 6000,
+            timeout: 5000,
             maximumAge: 0
           }
         );
       },
       {
         enableHighAccuracy: false,
-        timeout: 4500,
-        maximumAge: 60000
+        timeout: 4000,
+        maximumAge: 30000
       }
     );
   };
 
-  // Secondary Address Option: Switch cleanly to manual entry without mixing any GPS state
+  // Secondary Address Option: Focus shared address field in manual mode without mixing stale GPS state
   const handleSelectManualMode = () => {
+    gpsLocatingRef.current = false;
     gpsRequestIdRef.current += 1;
     userInteractedWithAddressRef.current = true;
     inFlightLogisticsRef.current = null;
@@ -323,8 +349,6 @@ export const CheckoutPage = () => {
       setDeliveryAddress('');
     }
     setAddressMode('manual');
-    setAddressConfirmed(false);
-    setIsEditingAddress(true);
     setGpsCoords(null);
     setGpsResolvedAddress('');
     setResolvingAddress(false);
@@ -335,24 +359,9 @@ export const CheckoutPage = () => {
     setOrderError('');
     setLogisticsData(null);
     setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
-  };
-
-  const handleConfirmAddress = () => {
-    const trimmed = deliveryAddress.trim();
-    if (!trimmed || trimmed.length < 5) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        deliveryAddress:
-          'Please enter a complete delivery address (minimum 5 characters) before confirming.'
-      }));
-      return;
-    }
-    userInteractedWithAddressRef.current = true;
-    setDeliveryAddress(trimmed);
-    setAddressConfirmed(true);
-    setIsEditingAddress(false);
-    setOrderError('');
-    setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
+    setTimeout(() => {
+      addressInputRef.current?.focus();
+    }, 0);
   };
 
   // Validate required guest checkout fields
@@ -364,15 +373,14 @@ export const CheckoutPage = () => {
     if (!customerPhone.trim() || !isValidCustomerPhone(customerPhone)) {
       errors.customerPhone = 'Please enter a valid 10-digit mobile number.';
     }
-    if (addressMode === 'none' || !deliveryAddress.trim() || deliveryAddress.trim().length < 5) {
-      errors.deliveryAddress =
-        'Please use Live GPS Location or enter your complete delivery address.';
-    } else if (!addressConfirmed) {
-      errors.deliveryAddress =
-        'Please confirm your delivery address before placing your order.';
+    const trimmedAddress = deliveryAddress.trim();
+    if (!trimmedAddress) {
+      errors.deliveryAddress = 'Please provide your delivery address to continue.';
+    } else if (trimmedAddress.length < 5) {
+      errors.deliveryAddress = 'Please provide a complete delivery address to continue.';
     }
     setFieldErrors(errors);
-    return Object.keys(errors).length === 0;
+    return errors;
   };
 
   const handleCopyMessage = async () => {
@@ -397,8 +405,13 @@ export const CheckoutPage = () => {
 
     setOrderError('');
 
-    if (!validateForm()) {
-      const errMsg = 'Please complete and confirm all required delivery details.';
+    const errors = validateForm();
+    if (Object.keys(errors).length > 0) {
+      const errMsg =
+        errors.deliveryAddress ||
+        errors.customerName ||
+        errors.customerPhone ||
+        'Please complete all required delivery details.';
       setOrderError(errMsg);
       toastError(errMsg);
       return;
@@ -458,9 +471,8 @@ export const CheckoutPage = () => {
         }
       }
 
+      // Product subtotal never includes unverified external distance charges
       const itemsSubtotal = latestCart.grandTotal;
-      const logisticsCharge = activeLogistics ? activeLogistics.logisticsCharge || 0 : 0;
-      const calculatedFinalTotal = Math.round((itemsSubtotal + logisticsCharge) * 100) / 100;
 
       const mapUrl =
         addressMode === 'gps' && gpsCoords
@@ -473,10 +485,10 @@ export const CheckoutPage = () => {
           phone: customerPhone.trim()
         },
         items: latestCart.items,
-        grandTotal: calculatedFinalTotal,
+        grandTotal: itemsSubtotal,
         subtotal: itemsSubtotal,
         logistics: activeLogistics,
-        finalTotal: calculatedFinalTotal,
+        finalTotal: itemsSubtotal,
         deliveryAddress: deliveryAddress.trim(),
         locationLink: mapUrl,
         deliveryNotes: orderNotes.trim()
@@ -572,9 +584,7 @@ export const CheckoutPage = () => {
     );
   }
 
-  const finalTotal =
-    Math.round((grandTotal + (logisticsData ? logisticsData.logisticsCharge || 0 : 0)) * 100) /
-    100;
+  const productSubtotal = grandTotal;
 
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 py-8">
@@ -697,7 +707,7 @@ export const CheckoutPage = () => {
             </div>
           </div>
 
-          {/* Delivery Address Selection (Primary: Live GPS, Secondary: Manual Entry) */}
+          {/* Delivery Address Section (Primary: Live GPS auto-fill, Secondary: Manual Entry, Single Shared Field) */}
           <div className="space-y-3 pt-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="block text-xs font-bold text-gray-700 uppercase tracking-wider">
@@ -705,115 +715,96 @@ export const CheckoutPage = () => {
               </span>
               {addressMode !== 'none' && (
                 <span className="text-[11px] font-semibold text-olive-700">
-                  {addressMode === 'gps' ? 'Live GPS Location' : 'Manual Address Entry'}
+                  {addressMode === 'gps' && gpsCoords
+                    ? 'Auto-filled via Live GPS (Editable)'
+                    : 'Manual Address Entry'}
                 </span>
               )}
             </div>
 
-            {/* Initial Choice OR Locating OR GPS Error State */}
-            {(addressMode === 'none' ||
-              (addressMode === 'gps' && gpsStatus !== 'success')) && (
-              <div className="space-y-3">
-                {/* PRIMARY OPTION: Use My Live GPS Location */}
-                <button
-                  type="button"
-                  onClick={handleDetectGps}
-                  disabled={gpsStatus === 'locating'}
-                  data-testid="gps-location-btn"
-                  className="w-full flex flex-col items-center justify-center gap-1 px-5 py-4 rounded-2xl bg-gradient-to-r from-mango-500 via-mango-600 to-olive-800 hover:from-mango-600 hover:to-olive-900 text-white shadow-md hover:shadow-lg transition active:scale-[0.99] disabled:opacity-70"
-                >
-                  {gpsStatus === 'locating' ? (
-                    <>
-                      <span className="flex items-center gap-2 text-sm sm:text-base font-extrabold">
-                        <RefreshCw className="w-5 h-5 animate-spin shrink-0" />
-                        <span>Detecting Live GPS Location...</span>
-                      </span>
-                      <span className="text-xs font-medium text-amber-100">
-                        Please allow location access in your browser
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="flex items-center gap-2 text-sm sm:text-base font-extrabold tracking-wide">
-                        <MapPin className="w-5 h-5 shrink-0" />
-                        <span>📍 Use My Live GPS Location</span>
-                      </span>
-                      <span className="text-xs font-medium text-amber-100">
-                        Recommended – Detect your current location
-                      </span>
-                    </>
-                  )}
-                </button>
-
-                {/* GPS Error Fallback Alert */}
-                {gpsStatus === 'error' && gpsError && (
-                  <div
-                    role="alert"
-                    data-testid="gps-error-alert"
-                    className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2.5"
-                  >
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <p className="font-bold">Could not use Live GPS</p>
-                      <p>{gpsError}</p>
-                    </div>
-                  </div>
-                )}
-
-                {/* OR Divider */}
-                <div className="flex items-center gap-3">
-                  <div className="h-px flex-1 bg-cream-200" />
-                  <span className="text-[11px] font-bold uppercase tracking-widest text-gray-400">
-                    OR
+            {/* PRIMARY OPTION: Use My Live GPS Location */}
+            <button
+              type="button"
+              onClick={handleDetectGps}
+              disabled={gpsStatus === 'locating'}
+              data-testid="gps-location-btn"
+              className="w-full flex flex-col items-center justify-center gap-1 px-5 py-4 rounded-2xl bg-gradient-to-r from-mango-500 via-mango-600 to-olive-800 hover:from-mango-600 hover:to-olive-900 text-white shadow-md hover:shadow-lg transition active:scale-[0.99] disabled:opacity-70"
+            >
+              {gpsStatus === 'locating' ? (
+                <>
+                  <span className="flex items-center gap-2 text-sm sm:text-base font-extrabold">
+                    <RefreshCw className="w-5 h-5 animate-spin shrink-0" />
+                    <span>
+                      {gpsRefining ? 'Refining Live GPS Position...' : 'Detecting Live GPS Location...'}
+                    </span>
                   </span>
-                  <div className="h-px flex-1 bg-cream-200" />
-                </div>
+                  <span className="text-xs font-medium text-amber-100">
+                    Please allow location access in your browser
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="flex items-center gap-2 text-sm sm:text-base font-extrabold tracking-wide">
+                    <MapPin className="w-5 h-5 shrink-0" />
+                    <span>📍 Use My Live GPS Location</span>
+                  </span>
+                  <span className="text-xs font-medium text-amber-100">
+                    Recommended – Detect &amp; auto-fill your current location
+                  </span>
+                </>
+              )}
+            </button>
 
-                {/* SECONDARY OPTION: Enter Address Manually */}
-                <button
-                  type="button"
-                  onClick={handleSelectManualMode}
-                  data-testid="manual-address-btn"
-                  className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-cream-50 hover:bg-cream-100 text-gray-700 border border-cream-300 text-xs sm:text-sm font-semibold transition"
-                >
-                  <Edit3 className="w-4 h-4 text-gray-500" />
-                  <span>Enter Address Manually</span>
-                </button>
+            {/* GPS Error Fallback Alert */}
+            {gpsStatus === 'error' && gpsError && (
+              <div
+                role="alert"
+                data-testid="gps-error-alert"
+                className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2.5"
+              >
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-bold">Could not use Live GPS</p>
+                  <p>{gpsError}</p>
+                </div>
               </div>
             )}
 
-            {/* GPS DETECTED CARD & VERIFICATION */}
+            {/* OR Divider & SECONDARY OPTION: Enter Address Manually */}
+            <div className="flex items-center gap-3">
+              <div className="h-px flex-1 bg-cream-200" />
+              <span className="text-[11px] font-bold uppercase tracking-widest text-gray-400">
+                OR
+              </span>
+              <div className="h-px flex-1 bg-cream-200" />
+            </div>
+
+            <button
+              type="button"
+              onClick={handleSelectManualMode}
+              data-testid="manual-address-btn"
+              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-cream-50 hover:bg-cream-100 text-gray-700 border border-cream-300 text-xs sm:text-sm font-semibold transition"
+            >
+              <Edit3 className="w-4 h-4 text-gray-500" />
+              <span>Enter Address Manually</span>
+            </button>
+
+            {/* GPS Metadata / Auto-fill Status Banner (when GPS succeeded) */}
             {addressMode === 'gps' && gpsStatus === 'success' && gpsCoords && (
               <div
                 data-testid="gps-address-card"
-                className={`rounded-2xl border p-4 space-y-3 ${
-                  addressConfirmed
-                    ? 'bg-emerald-50/70 border-emerald-300'
-                    : 'bg-cream-50 border-mango-200'
-                }`}
+                className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <div
-                      className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                        addressConfirmed
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-mango-500 text-white'
-                      }`}
-                    >
-                      {addressConfirmed ? (
-                        <CheckCircle2 className="w-4 h-4" />
-                      ) : (
-                        <Compass className="w-4 h-4" />
-                      )}
+                    <div className="w-7 h-7 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                      <CheckCircle2 className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
                       <p className="text-xs font-extrabold text-gray-900">
-                        {addressConfirmed
-                          ? 'Confirmed GPS Delivery Location'
-                          : 'Detected GPS Location'}
+                        Live GPS Coordinates Captured
                       </p>
-                      <p className="text-[11px] font-mono text-gray-500 truncate">
+                      <p className="text-[11px] font-mono text-gray-600 truncate">
                         {gpsCoords.lat.toFixed(5)}, {gpsCoords.lng.toFixed(5)}
                       </p>
                     </div>
@@ -832,237 +823,73 @@ export const CheckoutPage = () => {
                     <button
                       type="button"
                       onClick={handleDetectGps}
-                      className="font-semibold text-olive-700 hover:underline"
+                      className="inline-flex items-center gap-1 font-semibold text-olive-700 hover:underline"
                     >
-                      Detect Again
+                      <Compass className="w-3 h-3" />
+                      <span>Detect Again</span>
                     </button>
                   </div>
                 </div>
 
+                {resolvingAddress && (
+                  <div className="p-2.5 rounded-xl bg-white border border-cream-200 text-xs text-gray-600 flex items-center gap-2">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-mango-600 shrink-0" />
+                    <span>Fetching readable street address into field below...</span>
+                  </div>
+                )}
+
                 {gpsWarning && (
-                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-start gap-2">
+                  <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 flex items-start gap-2">
                     <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <span>{gpsWarning}</span>
                   </div>
                 )}
-
-                {gpsRefining && (
-                  <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-800 flex items-center gap-2">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" />
-                    <span>Quick cached location shown — refining live GPS precision...</span>
-                  </div>
-                )}
-
-                {resolvingAddress && !isEditingAddress && (
-                  <div className="p-3 rounded-xl bg-white border border-cream-200 text-xs text-gray-600 flex items-center gap-2">
-                    <RefreshCw className="w-4 h-4 animate-spin text-mango-600 shrink-0" />
-                    <span>Looking up readable street address...</span>
-                  </div>
-                )}
-
-                {!resolvingAddress && isEditingAddress ? (
-                  <div className="space-y-2.5">
-                    <label
-                      htmlFor="checkout-address"
-                      className="block text-[11px] font-bold text-gray-700 uppercase tracking-wider"
-                    >
-                      Complete / Edit Detected Address
-                    </label>
-                    <div className="relative">
-                      <MapPin className="absolute left-3.5 top-3 w-4 h-4 text-gray-400" />
-                      <textarea
-                        id="checkout-address"
-                        rows={3}
-                        value={deliveryAddress}
-                        onChange={(e) => {
-                          userInteractedWithAddressRef.current = true;
-                          setDeliveryAddress(e.target.value);
-                          setAddressConfirmed(false);
-                          if (fieldErrors.deliveryAddress) {
-                            setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
-                          }
-                        }}
-                        placeholder="House/Flat No., Street, Landmark, Area, Town/City"
-                        required
-                        className={`w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border text-sm text-gray-900 focus:outline-none focus:ring-2 transition ${
-                          fieldErrors.deliveryAddress
-                            ? 'border-red-400 focus:ring-red-400'
-                            : 'border-cream-200 focus:ring-mango-500'
-                        }`}
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleConfirmAddress}
-                        data-testid="confirm-address-btn"
-                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-xs transition"
-                      >
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>Confirm Location</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleSelectManualMode}
-                        className="px-3 py-2 rounded-xl text-xs font-semibold text-gray-600 hover:text-gray-900 hover:bg-cream-100 transition"
-                      >
-                        Enter Address Manually
-                      </button>
-                    </div>
-                  </div>
-                ) : !resolvingAddress ? (
-                  <div className="space-y-3">
-                    <div
-                      data-testid="detected-gps-address"
-                      className="p-3 rounded-xl bg-white border border-cream-200 text-sm text-gray-900 leading-relaxed"
-                    >
-                      {deliveryAddress}
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        {!addressConfirmed ? (
-                          <button
-                            type="button"
-                            onClick={handleConfirmAddress}
-                            data-testid="confirm-address-btn"
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-xs transition"
-                          >
-                            <CheckCircle2 className="w-4 h-4" />
-                            <span>Confirm Location</span>
-                          </button>
-                        ) : (
-                          <span
-                            data-testid="address-confirmed-badge"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Location Confirmed</span>
-                          </span>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            userInteractedWithAddressRef.current = true;
-                            setIsEditingAddress(true);
-                            setAddressConfirmed(false);
-                          }}
-                          data-testid="edit-address-btn"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-cream-100 border border-cream-300 text-gray-700 text-xs font-bold transition"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Edit Address</span>
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={handleSelectManualMode}
-                        className="text-xs font-semibold text-gray-500 hover:text-gray-900 underline"
-                      >
-                        Enter Address Manually
-                      </button>
-                    </div>
-                  </div>
-                ) : null}
               </div>
             )}
 
-            {/* MANUAL ADDRESS FORM (SECONDARY OPTION) */}
-            {addressMode === 'manual' && (
-              <div
-                data-testid="manual-address-section"
-                className={`rounded-2xl border p-4 space-y-3 ${
-                  addressConfirmed
-                    ? 'bg-emerald-50/70 border-emerald-300'
-                    : 'bg-cream-50 border-cream-200'
-                }`}
+            {/* Shared Editable Mandatory Delivery Address Field */}
+            <div className="space-y-1.5" data-testid="delivery-address-field-wrapper">
+              <label
+                htmlFor="checkout-address"
+                className="block text-[11px] font-bold text-gray-600 uppercase tracking-wider"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-gray-800">
-                    {addressConfirmed ? 'Confirmed Manual Delivery Address' : 'Enter Address Manually'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleDetectGps}
-                    className="inline-flex items-center gap-1 text-xs font-bold text-mango-700 hover:text-mango-800 hover:underline"
-                  >
-                    <Compass className="w-3.5 h-3.5" />
-                    <span>Use Live GPS Location Instead</span>
-                  </button>
-                </div>
-
-                {addressConfirmed ? (
-                  <div className="space-y-3">
-                    <div
-                      data-testid="confirmed-manual-address"
-                      className="p-3 rounded-xl bg-white border border-cream-200 text-sm text-gray-900 leading-relaxed"
-                    >
-                      {deliveryAddress}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        data-testid="address-confirmed-badge"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Address Confirmed</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAddressConfirmed(false);
-                          setIsEditingAddress(true);
-                        }}
-                        data-testid="edit-address-btn"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-cream-100 border border-cream-300 text-gray-700 text-xs font-bold transition"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        <span>Edit Address</span>
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    <label htmlFor="checkout-address" className="sr-only">
-                      Delivery Address
-                    </label>
-                    <div className="relative">
-                      <MapPin className="absolute left-3.5 top-3 w-4 h-4 text-gray-400" />
-                      <textarea
-                        id="checkout-address"
-                        rows={3}
-                        value={deliveryAddress}
-                        onChange={(e) => {
-                          setDeliveryAddress(e.target.value);
-                          setAddressConfirmed(false);
-                          if (fieldErrors.deliveryAddress) {
-                            setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
-                          }
-                        }}
-                        placeholder="House/Flat No., Street, Landmark, Area, Town/City, Pincode"
-                        required
-                        className={`w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border text-sm text-gray-900 focus:outline-none focus:ring-2 transition ${
-                          fieldErrors.deliveryAddress
-                            ? 'border-red-400 focus:ring-red-400'
-                            : 'border-cream-200 focus:ring-mango-500'
-                        }`}
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleConfirmAddress}
-                      data-testid="confirm-address-btn"
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-olive-800 hover:bg-olive-900 text-white text-xs font-extrabold shadow-xs transition"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Confirm Address</span>
-                    </button>
-                  </div>
-                )}
+                Full Delivery Address (Auto-filled by GPS or enter manually)
+              </label>
+              <div className="relative">
+                <MapPin className="absolute left-3.5 top-3 w-4 h-4 text-gray-400" />
+                <textarea
+                  ref={addressInputRef}
+                  id="checkout-address"
+                  rows={3}
+                  value={deliveryAddress}
+                  onChange={(e) => {
+                    userInteractedWithAddressRef.current = true;
+                    setDeliveryAddress(e.target.value);
+                    if (addressMode === 'none') {
+                      setAddressMode('manual');
+                    }
+                    if (fieldErrors.deliveryAddress) {
+                      setFieldErrors((prev) => ({ ...prev, deliveryAddress: undefined }));
+                    }
+                    if (orderError) {
+                      setOrderError('');
+                    }
+                  }}
+                  placeholder="House/Flat No., Street, Landmark, Area, Town/City, Pincode"
+                  required
+                  className={`w-full pl-10 pr-4 py-2.5 rounded-xl bg-white border text-sm text-gray-900 focus:outline-none focus:ring-2 transition ${
+                    fieldErrors.deliveryAddress
+                      ? 'border-red-400 focus:ring-red-400'
+                      : 'border-cream-200 focus:ring-mango-500'
+                  }`}
+                />
               </div>
-            )}
+              {gpsResolvedAddress && addressMode === 'gps' && (
+                <p className="text-[11px] text-emerald-700 font-medium">
+                  GPS address auto-filled above. You can edit house/flat details anytime before placing your order.
+                </p>
+              )}
+            </div>
 
             {fieldErrors.deliveryAddress && (
               <p
@@ -1133,14 +960,16 @@ export const CheckoutPage = () => {
           {/* Pricing Breakdown */}
           <div className="mt-5 pt-4 border-t border-cream-200 space-y-2.5 text-sm">
             <div className="flex items-center justify-between text-gray-600">
-              <span>Items Subtotal:</span>
-              <span className="font-bold text-gray-900">{formatCurrency(grandTotal)}</span>
+              <span>Product Subtotal:</span>
+              <span className="font-bold text-gray-900" data-testid="checkout-product-subtotal">
+                {formatCurrency(productSubtotal)}
+              </span>
             </div>
 
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Truck className="w-4 h-4 text-mango-600 shrink-0" />
-                <span className="font-medium text-gray-700">Delivery & Logistics:</span>
+                <span className="font-medium text-gray-700">Delivery Charges:</span>
                 {logisticsData?.isInside && (
                   <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded-full uppercase tracking-wider">
                     Tanuku Circle
@@ -1148,48 +977,63 @@ export const CheckoutPage = () => {
                 )}
               </div>
 
-              <div className="text-right">
+              <div className="text-right" data-testid="checkout-delivery-status">
                 {loadingLogistics ? (
                   <span className="inline-flex items-center gap-1 text-xs text-mango-700 font-semibold">
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                    <span>Calculating...</span>
+                    <span>Checking delivery area...</span>
                   </span>
-                ) : logisticsData ? (
-                  logisticsData.isInside ? (
-                    <div>
-                      <span className="text-sm font-black text-emerald-700">FREE DELIVERY</span>
-                      <p className="text-[10px] text-gray-400">Inside Tanuku Circle (₹0)</p>
-                    </div>
-                  ) : (
-                    <div>
-                      <span className="text-sm font-black text-gray-900">
-                        {formatCurrency(logisticsData.logisticsCharge)}
-                      </span>
-                      <p className="text-[10px] text-gray-500 font-mono">
-                        {logisticsData.distanceKm} km @ ₹{logisticsData.ratePerKm}/km
-                      </p>
-                    </div>
-                  )
+                ) : logisticsData?.isInside ? (
+                  <div>
+                    <span className="text-sm font-black text-emerald-700">FREE DELIVERY</span>
+                    <p className="text-[10px] text-gray-400">Inside Tanuku Circle (₹0)</p>
+                  </div>
                 ) : (
-                  <span className="text-xs text-gray-500">Confirmed on WhatsApp</span>
+                  <span className="text-xs font-bold text-amber-800">
+                    To be communicated by the store
+                  </span>
                 )}
               </div>
             </div>
 
-            {/* Grand Total */}
+            {/* Prominent Outside-Tanuku Delivery Policy Note */}
+            <div
+              data-testid="outside-tanuku-delivery-note"
+              className={`rounded-2xl border p-3.5 text-xs leading-relaxed flex items-start gap-2.5 ${
+                logisticsData?.isInside
+                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                  : 'bg-amber-50 border-amber-300 text-amber-950'
+              }`}
+            >
+              <Truck
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  logisticsData?.isInside ? 'text-emerald-700' : 'text-amber-700'
+                }`}
+              />
+              <div className="space-y-1">
+                {logisticsData?.isInside && (
+                  <p className="font-bold">
+                    Free delivery applies — your detected location is within Tanuku Circle!
+                  </p>
+                )}
+                <p className="font-semibold">{OUTSIDE_TANUKU_DELIVERY_NOTE}</p>
+              </div>
+            </div>
+
+            {/* Product Subtotal Summary Total */}
             <div className="pt-3 border-t border-cream-200 flex items-center justify-between">
               <div>
-                <span className="font-display font-bold text-gray-900 text-base">Grand Total:</span>
+                <span className="font-display font-bold text-gray-900 text-base">
+                  Product Total:
+                </span>
                 <p className="text-[11px] text-gray-500">
                   {logisticsData?.isInside
-                    ? 'Includes free delivery inside Tanuku Circle'
-                    : logisticsData
-                    ? `Includes ₹${logisticsData.logisticsCharge} delivery logistics`
-                    : 'Free inside Tanuku Circle; outside charges confirmed on WhatsApp'}
+                    ? 'Free delivery inside Tanuku Circle (₹0 delivery charge)'
+                    : 'Additional delivery charges outside Tanuku will be communicated by the store'}
                 </p>
               </div>
-              <span className="text-2xl font-black text-emerald-700">
-                {formatCurrency(finalTotal)}
+              <span className="text-2xl font-black text-emerald-700" data-testid="checkout-final-total">
+                {formatCurrency(productSubtotal)}
               </span>
             </div>
           </div>
@@ -1226,10 +1070,12 @@ export const CheckoutPage = () => {
                 Direct WhatsApp Ordering
               </p>
               <h3 className="text-xl font-display font-black text-white mt-0.5">
-                Grand Total: {formatCurrency(finalTotal)}
+                Product Subtotal: {formatCurrency(productSubtotal)}
               </h3>
               <p className="text-xs text-olive-200 mt-1 max-w-md">
-                Clicking opens WhatsApp with your pack sizes, prices, and delivery address pre-filled. Tap Send inside WhatsApp to complete your order.
+                {logisticsData?.isInside
+                  ? 'Free delivery inside Tanuku Circle! Clicking opens WhatsApp with your pack sizes, prices, and address pre-filled.'
+                  : 'Free inside Tanuku Circle; any additional outside-Tanuku delivery charges will be communicated by the store. Tap Send inside WhatsApp to submit.'}
               </p>
             </div>
 

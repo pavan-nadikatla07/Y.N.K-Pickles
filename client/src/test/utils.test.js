@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+// @vitest-environment jsdom
+import { describe, it, expect, vi } from 'vitest';
 import {
   calculateItemSubtotal,
   formatUnit,
@@ -9,6 +10,7 @@ import {
   createWhatsAppUrl,
   normalizeWhatsAppNumber
 } from '../utils/whatsapp.js';
+import { reverseGeocodeCoordinates } from '../utils/googleMapsLoader.js';
 import {
   GUEST_CART_STORAGE_KEY,
   getEffectivePurchaseOptions,
@@ -272,35 +274,52 @@ describe('WhatsApp Message Generation & URL Encoding', () => {
     expect(message).toContain('Pack Size: 500 g');
     expect(message).toContain('Price Per Pack: ₹150');
     expect(message).toContain('Subtotal: ₹300');
-    expect(message).toContain('Total Product Amount: ₹460');
-    expect(message).toContain('Delivery Charges:');
-    expect(message).toContain('Grand Total: ₹460');
+    expect(message).toContain('Product Subtotal: ₹460');
+    expect(message).toContain('Delivery Charges: To be communicated by the store');
+    expect(message).toContain(
+      'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.'
+    );
+    expect(message).not.toContain('₹10/km');
   });
 
-  it('includes outside Tanuku Circle delivery charges accurately in total payable amount', () => {
-    const message = buildWhatsAppOrderMessage({
+  it('includes FREE DELIVERY inside Tanuku Circle and store-communicated policy outside without fabricated delivery fee', () => {
+    const sampleItem = [
+      {
+        productId: 'prod-mango',
+        packSizeId: 'opt-500',
+        productName: 'Mango Pickle',
+        packSize: '500 g',
+        numberOfPacks: 2,
+        pricePerPack: 150,
+        subtotal: 300
+      }
+    ];
+
+    const insideMsg = buildWhatsAppOrderMessage({
       customer,
-      items: [
-        {
-          productId: 'prod-mango',
-          packSizeId: 'opt-500',
-          productName: 'Mango Pickle',
-          packSize: '500 g',
-          numberOfPacks: 2,
-          pricePerPack: 150,
-          subtotal: 300
-        }
-      ],
+      items: sampleItem,
       subtotal: 300,
-      logistics: { isInside: false, distanceKm: 5.5, ratePerKm: 10, logisticsCharge: 55 },
-      finalTotal: 355,
-      grandTotal: 355,
+      logistics: { isInside: true, logisticsCharge: 0 },
+      deliveryAddress: 'Main Road, Tanuku'
+    });
+    expect(insideMsg).toContain('Product Subtotal: ₹300');
+    expect(insideMsg).toContain('Delivery Charges: FREE DELIVERY (Inside Tanuku Circle)');
+    expect(insideMsg).not.toContain('₹10/km');
+
+    const outsideMsg = buildWhatsAppOrderMessage({
+      customer,
+      items: sampleItem,
+      subtotal: 300,
+      logistics: { isInside: false, logisticsCharge: null },
       deliveryAddress: 'Attili Road, West Godavari'
     });
-
-    expect(message).toContain('Total Product Amount: ₹300');
-    expect(message).toContain('Delivery Charges: ₹55 (5.5 km road distance outside Tanuku Circle @ ₹10/km)');
-    expect(message).toContain('Grand Total: ₹355');
+    expect(outsideMsg).toContain('Product Subtotal: ₹300');
+    expect(outsideMsg).toContain('Delivery Charges: To be communicated by the store');
+    expect(outsideMsg).toContain(
+      'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.'
+    );
+    expect(outsideMsg).not.toContain('₹10/km');
+    expect(outsideMsg).not.toContain('₹55');
   });
 
   it('creates clean wa.me URL without plus signs, spaces, or leading zeros', () => {
@@ -312,5 +331,39 @@ describe('WhatsApp Message Generation & URL Encoding', () => {
     expect(url).toBe('https://wa.me/919876543210?text=Y.N.K%20PICKLES');
     expect(createWhatsAppUrl('07989057316', 'Hi')).toBe('https://wa.me/917989057316?text=Hi');
     expect(createWhatsAppUrl('123', 'Hi')).toBeNull();
+  });
+
+  it('deduplicates concurrent reverse-geocoding requests for identical coordinates', async () => {
+    const geocodeSpy = vi.fn(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                results: [{ formatted_address: 'RP Road, Tanuku, AP', place_id: 'gp-dedup' }]
+              }),
+            20
+          )
+        )
+    );
+    window.google = {
+      maps: {
+        Geocoder: class {
+          geocode = geocodeSpy;
+        }
+      }
+    };
+
+    try {
+      const [r1, r2] = await Promise.all([
+        reverseGeocodeCoordinates(16.7541, 81.6811),
+        reverseGeocodeCoordinates(16.7541, 81.6811)
+      ]);
+      expect(geocodeSpy).toHaveBeenCalledTimes(1);
+      expect(r1.formattedAddress).toBe('RP Road, Tanuku, AP');
+      expect(r2.formattedAddress).toBe('RP Road, Tanuku, AP');
+    } finally {
+      delete window.google;
+    }
   });
 });

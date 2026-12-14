@@ -266,22 +266,22 @@ export const CartPage = () => {
 
         <div className="flex items-center justify-between py-3 border-t border-cream-200">
           <span className="font-display font-black text-gray-900 text-lg sm:text-xl">
-            Grand Total:
+            Product Subtotal:
           </span>
           <span className="text-2xl sm:text-3xl font-black text-emerald-700">
             {formatCurrency(grandTotal)}
           </span>
         </div>
 
-        {/* Delivery Logistics Policy Note */}
+        {/* Delivery Policy Note */}
         <div className="mt-2 p-3 bg-cream-50 rounded-2xl border border-cream-200 text-xs text-gray-600 flex items-start gap-2.5">
           <span className="text-base shrink-0">🚚</span>
           <div>
             <p className="font-bold text-gray-800">
-              Free Delivery inside Tanuku Circle
+              Free Delivery within Tanuku Circle
             </p>
-            <p className="text-[11px] text-gray-500 mt-0.5">
-              Orders outside Tanuku Circle are charged at ₹10 per km road distance from the boundary (calculated automatically if you share GPS at checkout, or confirmed on WhatsApp).
+            <p className="text-[11px] text-gray-600 mt-0.5 leading-relaxed">
+              Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.
             </p>
           </div>
         </div>

@@ -498,7 +498,7 @@ describe('YNK Pickles API Integration Test Suite', () => {
     });
   });
 
-  describe('10. Logistics Delivery Pricing (Tanuku Circle Rules)', () => {
+  describe('10. Logistics Delivery Policy (Tanuku Circle Rules)', () => {
     it('Scenario 1: Customer location inside Tanuku Circle boundary => ₹0 (FREE DELIVERY)', async () => {
       // Tanuku town center coordinates
       const res = await request(app)
@@ -512,13 +512,12 @@ describe('YNK Pickles API Integration Test Suite', () => {
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(res.body.isInside).toBe(true);
-      expect(res.body.distanceKm).toBe(0);
       expect(res.body.logisticsCharge).toBe(0);
       expect(res.body.deliveryStatus).toBe('FREE_DELIVERY');
       expect(res.body.displayLabel).toContain('FREE DELIVERY');
     });
 
-    it('Scenario 2: Customer location outside Tanuku Circle boundary => ₹10/km road distance from boundary', async () => {
+    it('Scenario 2: Customer location outside Tanuku Circle boundary => store-communicated policy without ₹10/km fee', async () => {
       // Tadepalligudem coordinates (outside Tanuku Circle)
       const res = await request(app)
         .post('/api/v1/logistics/quote')
@@ -531,30 +530,34 @@ describe('YNK Pickles API Integration Test Suite', () => {
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(res.body.isInside).toBe(false);
-      expect(res.body.distanceKm).toBeGreaterThan(0);
-      expect(res.body.ratePerKm).toBe(10);
-      expect(res.body.logisticsCharge).toBe(Math.round(res.body.distanceKm * 10));
+      expect(res.body.ratePerKm).toBeUndefined();
+      expect(res.body.logisticsCharge).toBeNull();
       expect(res.body.deliveryStatus).toBe('OUTSIDE_CIRCLE');
-      expect(res.body.boundaryPoint).toBeDefined();
-      expect(res.body.boundaryPoint.lat).toBeDefined();
-      expect(res.body.boundaryPoint.lng).toBeDefined();
+      expect(res.body.displayLabel).toBe('To be communicated by the store');
+      expect(res.body.explanation).toContain(
+        'Additional delivery charges may apply for deliveries outside Tanuku'
+      );
     });
 
-    it('Scenario 3: Customer changes delivery location => logistics charge updates dynamically', async () => {
-      // Location A: Tadepalligudem
+    it('Scenario 3: Customer changes delivery location between inside and outside Tanuku => policy status updates dynamically', async () => {
+      // Location A: Inside Tanuku
       const resA = await request(app)
         .post('/api/v1/logistics/quote')
-        .send({ latitude: 16.8152, longitude: 81.5284 });
+        .send({ latitude: 16.7529, longitude: 81.6760 });
 
-      // Location B: Rajahmundry (further away)
+      // Location B: Rajahmundry (outside Tanuku Circle)
       const resB = await request(app)
         .post('/api/v1/logistics/quote')
         .send({ latitude: 17.0005, longitude: 81.7887 });
 
       expect(resA.status).toBe(200);
+      expect(resA.body.isInside).toBe(true);
+      expect(resA.body.logisticsCharge).toBe(0);
+
       expect(resB.status).toBe(200);
-      expect(resB.body.distanceKm).toBeGreaterThan(resA.body.distanceKm);
-      expect(resB.body.logisticsCharge).toBeGreaterThan(resA.body.logisticsCharge);
+      expect(resB.body.isInside).toBe(false);
+      expect(resB.body.logisticsCharge).toBeNull();
+      expect(resB.body.displayLabel).toBe('To be communicated by the store');
     });
 
     it('Scenario 4: Missing or invalid coordinates => returns clear 400 error and no fabricated charge', async () => {

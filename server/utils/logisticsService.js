@@ -111,117 +111,16 @@ export const findNearestPointOnBoundary = (lat, lng) => {
 };
 
 /**
- * Computes actual road driving distance in meters between two coordinates.
- * Multi-provider implementation:
- * 1. Checks if Google Routes/Directions API is configured and operational.
- * 2. Falls back to Open Source Routing Machine (OSRM) driving route API.
- * Never guesses or fabricates distances.
+ * Policy note shown to customers when delivery coordinates are outside Tanuku Circle
+ * or when distance-based automatic charges are not pre-calculated.
  */
-const googleRoutesDisabledUntilRef = { value: 0 };
-const logisticsQuoteCache = new Map();
-
-export const computeRoadDistanceMeters = async (origin, destination) => {
-  const originLat = Number(origin.lat);
-  const originLng = Number(origin.lng);
-  const destLat = Number(destination.lat);
-  const destLng = Number(destination.lng);
-
-  if (
-    isNaN(originLat) ||
-    isNaN(originLng) ||
-    isNaN(destLat) ||
-    isNaN(destLng) ||
-    originLat < -90 ||
-    originLat > 90 ||
-    destLat < -90 ||
-    destLat > 90
-  ) {
-    throw new Error('Invalid coordinate format for road distance calculation.');
-  }
-
-  // 1. Try Google Routes API if GOOGLE_MAPS_API_KEY is configured and not in 401/403 cooldown
-  const googleApiKey = process.env.GOOGLE_MAPS_API_KEY;
-  if (
-    googleApiKey &&
-    googleApiKey.trim().length > 10 &&
-    Date.now() >= googleRoutesDisabledUntilRef.value
-  ) {
-    try {
-      const response = await fetch(
-        'https://routes.googleapis.com/directions/v2:computeRoutes',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Goog-Api-Key': googleApiKey.trim(),
-            'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration'
-          },
-          body: JSON.stringify({
-            origin: { location: { latLng: { latitude: originLat, longitude: originLng } } },
-            destination: { location: { latLng: { latitude: destLat, longitude: destLng } } },
-            travelMode: 'DRIVE'
-          }),
-          signal: AbortSignal.timeout(3500)
-        }
-      );
-
-      if (response.ok) {
-        const data = await response.json();
-        if (data.routes && data.routes[0] && typeof data.routes[0].distanceMeters === 'number') {
-          return {
-            distanceMeters: data.routes[0].distanceMeters,
-            provider: 'google_routes'
-          };
-        }
-      } else {
-        const errJson = await response.json().catch(() => ({}));
-        if (response.status === 401 || response.status === 403) {
-          // Avoid repeating 403 latency on every request when Routes API isn't enabled on this key
-          googleRoutesDisabledUntilRef.value = Date.now() + 10 * 60 * 1000;
-        }
-        console.warn(
-          '[Logistics] Google Routes API returned status',
-          response.status,
-          errJson.error?.message || ''
-        );
-      }
-    } catch (gErr) {
-      console.warn('[Logistics] Google Routes API error, falling back to OSRM:', gErr.message);
-    }
-  }
-
-  // 2. High-precision OSRM Driving Road Routing Engine
-  const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${originLng},${originLat};${destLng},${destLat}?overview=false`;
-  try {
-    const res = await fetch(osrmUrl, {
-      headers: { 'User-Agent': 'YNKPickles-LogisticsService/1.0' },
-      signal: AbortSignal.timeout(5000)
-    });
-
-    if (!res.ok) {
-      throw new Error(`Routing service responded with status ${res.status}`);
-    }
-
-    const data = await res.json();
-    if (data.code === 'Ok' && data.routes && data.routes[0]) {
-      return {
-        distanceMeters: data.routes[0].distanceMeters || data.routes[0].distance,
-        provider: 'osrm'
-      };
-    } else if (data.code === 'NoRoute') {
-      throw new Error('No practical driving road route found between Tanuku Circle boundary and delivery location.');
-    } else {
-      throw new Error(`Routing calculation failed: ${data.message || data.code}`);
-    }
-  } catch (osrmErr) {
-    throw new Error(`Road distance calculation failed: ${osrmErr.message}`);
-  }
-};
+export const OUTSIDE_TANUKU_DELIVERY_NOTE =
+  'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.';
 
 /**
- * Calculates authoritative logistics quote according to business rules:
+ * Checks whether delivery coordinates fall inside or outside the Tanuku Circle boundary:
  * - Inside Tanuku Circle boundary => ₹0 (Free Delivery)
- * - Outside Tanuku Circle boundary => Road distance from nearest boundary point to destination in km × ₹10
+ * - Outside Tanuku Circle boundary => No calculated fee; communicated directly by the store.
  *
  * @param {{ latitude: number, longitude: number, address?: string }} coords
  * @returns {Promise<object>}
@@ -234,67 +133,31 @@ export const calculateLogisticsQuote = async ({ latitude, longitude, address = '
     throw new Error('Valid GPS coordinates (latitude and longitude) are required.');
   }
 
-  const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
-  const cachedQuote = logisticsQuoteCache.get(cacheKey);
-  if (cachedQuote && Date.now() - cachedQuote.cachedAt < 5 * 60 * 1000) {
-    return {
-      ...cachedQuote.quote,
-      destinationCoords: { lat, lng }
-    };
-  }
-
-  const RATE_PER_KM = 10;
   const isInside = isPointInTanukuCircle(lat, lng);
 
-  // Scenario 1: Inside Tanuku Circle => ₹0 (Free Delivery)
+  // Scenario 1: Inside Tanuku Circle => Free Delivery
   if (isInside) {
     return {
       success: true,
       isInside: true,
       circleName: 'Tanuku Circle',
-      distanceKm: 0,
-      ratePerKm: RATE_PER_KM,
       logisticsCharge: 0,
       deliveryStatus: 'FREE_DELIVERY',
       displayLabel: 'FREE DELIVERY',
-      explanation: 'Delivery location is inside Tanuku Circle boundary. Logistics charge is ₹0.',
+      explanation: 'Delivery location is inside Tanuku Circle boundary. Free delivery applies.',
       destinationCoords: { lat, lng }
     };
   }
 
-  // Scenario 2: Outside Tanuku Circle => Calculate road distance from nearest boundary point
-  const nearestBoundaryPoint = findNearestPointOnBoundary(lat, lng);
-  if (!nearestBoundaryPoint) {
-    throw new Error('Unable to determine closest Tanuku Circle boundary point.');
-  }
-
-  const roadResult = await computeRoadDistanceMeters(nearestBoundaryPoint, { lat, lng });
-  const rawKm = roadResult.distanceMeters / 1000;
-  // Round distance to 1 decimal place (e.g. 9.2 km)
-  const distanceKm = Math.round(rawKm * 10) / 10;
-  // Calculate charge: Distance in km × ₹10
-  const logisticsCharge = Math.round(distanceKm * RATE_PER_KM);
-
-  const quote = {
+  // Scenario 2: Outside Tanuku Circle => Additional delivery charges may apply (no automatic ₹/km fee)
+  return {
     success: true,
     isInside: false,
     circleName: 'Tanuku Circle',
-    distanceKm,
-    ratePerKm: RATE_PER_KM,
-    logisticsCharge,
+    logisticsCharge: null,
     deliveryStatus: 'OUTSIDE_CIRCLE',
-    displayLabel: `₹${logisticsCharge} (${distanceKm} km outside Tanuku Circle)`,
-    explanation: `Delivery location is ${distanceKm} km road distance outside Tanuku Circle boundary charged at ₹${RATE_PER_KM}/km.`,
-    boundaryPoint: {
-      lat: Number(nearestBoundaryPoint.lat.toFixed(6)),
-      lng: Number(nearestBoundaryPoint.lng.toFixed(6))
-    },
-    destinationCoords: { lat, lng },
-    routingProvider: roadResult.provider
+    displayLabel: 'To be communicated by the store',
+    explanation: OUTSIDE_TANUKU_DELIVERY_NOTE,
+    destinationCoords: { lat, lng }
   };
-
-  if (logisticsQuoteCache.size > 200) logisticsQuoteCache.clear();
-  logisticsQuoteCache.set(cacheKey, { quote, cachedAt: Date.now() });
-
-  return quote;
 };

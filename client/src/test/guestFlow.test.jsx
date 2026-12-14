@@ -119,8 +119,8 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     success: true,
     isInside: true,
     logisticsCharge: 0,
-    distanceKm: 0,
-    ratePerKm: 10
+    deliveryStatus: 'FREE_DELIVERY',
+    displayLabel: 'FREE DELIVERY'
   };
 
   beforeEach(() => {
@@ -137,8 +137,8 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
       success: true,
       isInside: true,
       logisticsCharge: 0,
-      distanceKm: 0,
-      ratePerKm: 10
+      deliveryStatus: 'FREE_DELIVERY',
+      displayLabel: 'FREE DELIVERY'
     };
 
     globalThis.fetch = vi.fn(async (url, options = {}) => {
@@ -663,32 +663,30 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     await setInputValue('#checkout-name', 'Example Customer');
     await setInputValue('#checkout-phone', '9876543210');
 
-    // Attempt submit without selecting/confirming any address -> must block checkout
-    await act(async () => {
-      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-    });
-    expect(window.open).not.toHaveBeenCalled();
-    expect(view.container.querySelector('[data-testid="address-validation-error"]')).not.toBeNull();
-
-    // Select manual entry, enter address, verify confirmation is still required before submit
-    await act(async () => {
-      manualBtn.click();
-    });
-    await setInputValue('#checkout-address', 'Door 4-12, Main Road, Tanuku');
+    // Attempt submit with empty address -> must block checkout with exact error message
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     expect(window.open).not.toHaveBeenCalled();
     expect(
       view.container.querySelector('[data-testid="address-validation-error"]').textContent
-    ).toContain('confirm');
+    ).toBe('Please provide your delivery address to continue.');
 
-    // Confirm manual address -> submit succeeds without mixed GPS coordinates
+    // Whitespace-only address must also be rejected with exact error message
     await act(async () => {
-      view.container.querySelector('[data-testid="confirm-address-btn"]').click();
+      manualBtn.click();
     });
-    expect(view.container.querySelector('[data-testid="address-confirmed-badge"]')).not.toBeNull();
+    await setInputValue('#checkout-address', '    \n   ');
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(window.open).not.toHaveBeenCalled();
+    expect(
+      view.container.querySelector('[data-testid="address-validation-error"]').textContent
+    ).toBe('Please provide your delivery address to continue.');
 
+    // Enter valid manual address -> submits directly without extra confirmation step
+    await setInputValue('#checkout-address', 'Door 4-12, Main Road, Tanuku');
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
@@ -707,12 +705,15 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     expect(decoded).toContain('Pack Size: 500 g');
     expect(decoded).toContain('Price Per Pack: ₹150');
     expect(decoded).toContain('Subtotal: ₹300');
-    expect(decoded).toContain('Grand Total: ₹460');
+    expect(decoded).toContain('Product Subtotal: ₹460');
+    expect(decoded).toContain('Delivery Charges: To be communicated by the store');
+    expect(decoded).toContain('Additional delivery charges may apply for deliveries outside Tanuku');
+    expect(decoded).not.toContain('₹10/km');
 
     await view.unmount();
   });
 
-  it('detects live GPS on click, lets customer edit & confirm address, includes map link in WhatsApp, and clears GPS if switched to manual', async () => {
+  it('auto-populates delivery address directly from GPS without confirmation step, allows direct edits, and clears GPS if switched to manual', async () => {
     localStorage.setItem(
       GUEST_CART_STORAGE_KEY,
       JSON.stringify([
@@ -763,17 +764,17 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
 
     await flushTimersAndPromises();
 
-    // Detected address card appears and awaits confirmation
-    const detectedBox = view.container.querySelector('[data-testid="detected-gps-address"]');
-    expect(detectedBox.textContent).toContain(
+    // Address field is automatically populated cleanly with NO separate Confirm Location button
+    expect(view.container.querySelector('[data-testid="confirm-address-btn"]')).toBeNull();
+    const addrInput = view.container.querySelector('#checkout-address');
+    expect(addrInput.value).toBe(
       'NH16 Service Road, Tanuku, West Godavari, Andhra Pradesh 534211'
     );
+    expect(view.container.querySelector('[data-testid="checkout-delivery-status"]').textContent).toContain(
+      'FREE DELIVERY'
+    );
 
-    // Edit detected address to add flat/landmark details
-    await act(async () => {
-      view.container.querySelector('[data-testid="edit-address-btn"]').click();
-    });
-    const addrInput = view.container.querySelector('#checkout-address');
+    // Edit auto-populated address directly and submit immediately (no confirm click needed)
     const setter = Object.getOwnPropertyDescriptor(
       window.HTMLTextAreaElement.prototype,
       'value'
@@ -785,12 +786,7 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
       );
       addrInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await act(async () => {
-      view.container.querySelector('[data-testid="confirm-address-btn"]').click();
-    });
-    expect(view.container.querySelector('[data-testid="address-confirmed-badge"]')).not.toBeNull();
 
-    // Fill name & phone and submit -> WhatsApp URL includes confirmed address + Maps link
     const nameInput = view.container.querySelector('#checkout-name');
     const phoneInput = view.container.querySelector('#checkout-phone');
     const inputSetter = Object.getOwnPropertyDescriptor(
@@ -811,7 +807,9 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     expect(window.open).toHaveBeenCalledTimes(1);
     const decoded = decodeURIComponent(window.open.mock.calls[0][0].split('?text=')[1]);
     expect(decoded).toContain('Address: Flat 202, NH16 Service Road, Tanuku, West Godavari 534211');
+    expect(decoded).toContain('Delivery Charges: FREE DELIVERY (Inside Tanuku Circle)');
     expect(decoded).toContain('Location Map: https://www.google.com/maps?q=16.75432,81.68123');
+    expect(decoded).not.toContain('₹10/km');
 
     // Switching from GPS to Manual clears the prior GPS address so addresses never mix
     await act(async () => {
@@ -821,10 +819,7 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
       if (closeModalBtn) closeModalBtn.click();
     });
     await act(async () => {
-      const switchManualBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
-        b.textContent.includes('Enter Address Manually')
-      );
-      switchManualBtn.click();
+      view.container.querySelector('[data-testid="manual-address-btn"]').click();
     });
     expect(view.container.querySelector('#checkout-address').value).toBe('');
     expect(view.container.querySelector('[data-testid="gps-address-card"]')).toBeNull();
@@ -916,7 +911,7 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     });
     await flushTimersAndPromises();
 
-    expect(view.container.textContent).toContain('automatic address lookup failed');
+    expect(view.container.textContent).toContain('automatic street address lookup failed');
     const textarea = view.container.querySelector('#checkout-address');
     expect(textarea).not.toBeNull();
     expect(textarea.value).toBe('');
@@ -924,7 +919,7 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     await view.unmount();
   });
 
-  it('handles missing WhatsApp number cleanly, handles popup blocker fallback, and includes outside-Tanuku delivery charges', async () => {
+  it('handles missing WhatsApp number, popup blocker fallback, and shows store-communicated policy outside Tanuku with no ₹10/km fee', async () => {
     localStorage.setItem(
       GUEST_CART_STORAGE_KEY,
       JSON.stringify([
@@ -946,9 +941,11 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     mockLogisticsQuote = {
       success: true,
       isInside: false,
-      logisticsCharge: 50,
-      distanceKm: 5,
-      ratePerKm: 10
+      logisticsCharge: null,
+      deliveryStatus: 'OUTSIDE_CIRCLE',
+      displayLabel: 'To be communicated by the store',
+      explanation:
+        'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.'
     };
     mockGeocodeDisplayName = 'Attili Road, Relangi, Andhra Pradesh';
     window.google = {
@@ -975,7 +972,6 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
 
     const view = await renderAppAt('/checkout');
 
-    // Fill details & detect + confirm outside-Tanuku GPS location
     const setVal = async (selector, val) => {
       const el = view.container.querySelector(selector);
       const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
@@ -992,12 +988,15 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     });
     await flushTimersAndPromises();
 
-    expect(view.container.textContent).toContain('₹50');
-    expect(view.container.textContent).toContain('₹130'); // 80 + 50 delivery
-
-    await act(async () => {
-      view.container.querySelector('[data-testid="confirm-address-btn"]').click();
-    });
+    // Product subtotal stays ₹80, outside policy note is shown prominently, and zero ₹10/km fee appears
+    expect(view.container.querySelector('[data-testid="checkout-delivery-status"]').textContent).toContain(
+      'To be communicated by the store'
+    );
+    expect(view.container.querySelector('[data-testid="outside-tanuku-delivery-note"]').textContent).toContain(
+      'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.'
+    );
+    expect(view.container.querySelector('[data-testid="checkout-final-total"]').textContent).toBe('₹80');
+    expect(view.container.textContent).not.toContain('₹10/km');
 
     // Click Place Order with WhatsApp while store WhatsApp number is unavailable -> clear error & cart intact
     await act(async () => {
@@ -1027,16 +1026,19 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
 
     expect(window.open).toHaveBeenCalledTimes(1);
     const decoded = decodeURIComponent(window.open.mock.calls[0][0].split('?text=')[1]);
-    expect(decoded).toContain('Total Product Amount: ₹80');
-    expect(decoded).toContain('Delivery Charges: ₹50 (5 km road distance outside Tanuku Circle @ ₹10/km)');
-    expect(decoded).toContain('Grand Total: ₹130');
+    expect(decoded).toContain('Product Subtotal: ₹80');
+    expect(decoded).toContain('Delivery Charges: To be communicated by the store');
+    expect(decoded).toContain(
+      'Note: Additional delivery charges may apply for deliveries outside Tanuku. The final delivery charges will be communicated to you by the store.'
+    );
+    expect(decoded).not.toContain('₹10/km');
     expect(view.container.textContent).toContain('Open WhatsApp Now');
     expect(JSON.parse(localStorage.getItem(GUEST_CART_STORAGE_KEY))).toHaveLength(1);
 
     await view.unmount();
   });
 
-  it('refines stale cached GPS location silently with fresh GPS fix and prevents duplicate simultaneous clicks', async () => {
+  it('never populates stale >30s cached GPS position as current address and deduplicates simultaneous geocode requests', async () => {
     localStorage.setItem(
       GUEST_CART_STORAGE_KEY,
       JSON.stringify([
@@ -1055,22 +1057,21 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     );
 
     let callNum = 0;
+    const geocodeSpy = vi.fn(async ({ location }) => ({
+      results: [
+        {
+          formatted_address:
+            location.lat > 16.755
+              ? 'Fresh GPS Street, Tanuku 534211'
+              : 'Stale Cached Road, Tanuku 534211',
+          place_id: 'gp-refine'
+        }
+      ]
+    }));
     window.google = {
       maps: {
         Geocoder: class {
-          async geocode({ location }) {
-            return {
-              results: [
-                {
-                  formatted_address:
-                    location.lat > 16.755
-                      ? 'Fresh GPS Street, Tanuku 534211'
-                      : 'Stale Cached Road, Tanuku 534211',
-                  place_id: 'gp-refine'
-                }
-              ]
-            };
-          }
+          geocode = geocodeSpy;
         }
       }
     };
@@ -1078,13 +1079,13 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
     const geoSpy = vi.fn((successCb) => {
       callNum += 1;
       if (callNum === 1) {
-        // Stale coarse cached location (>15s old & accuracy >150m)
+        // Stale cached location (45s old > 30s threshold): must NOT be used as verified current address
         successCb({
           coords: { latitude: 16.751, longitude: 81.681, accuracy: 300 },
           timestamp: Date.now() - 45000
         });
       } else {
-        // Refined fresh location arriving 30ms later
+        // Fresh high-accuracy fix arriving 30ms later
         setTimeout(() => {
           successCb({
             coords: { latitude: 16.759, longitude: 81.689, accuracy: 12 },
@@ -1102,12 +1103,15 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
 
     await act(async () => {
       view.container.querySelector('[data-testid="gps-location-btn"]').click();
+      // Duplicate rapid click while locating must be ignored
+      view.container.querySelector('[data-testid="gps-location-btn"]').click();
     });
     await flushTimersAndPromises();
 
-    // Fresh coordinate address should replace stale cached address automatically before confirmation
+    // Only fresh fix is geocoded and populated directly into #checkout-address
     expect(geoSpy).toHaveBeenCalledTimes(2);
-    expect(view.container.querySelector('[data-testid="detected-gps-address"]').textContent).toContain(
+    expect(geocodeSpy).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector('#checkout-address').value).toBe(
       'Fresh GPS Street, Tanuku 534211'
     );
 
