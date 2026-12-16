@@ -7,8 +7,8 @@ import {
   saveGuestCartToStorage,
   normalizeCartProduct,
   getEffectivePurchaseOptions,
-  parsePackAmountInProductUnit,
-  getTotalRequestedUnitsForProduct,
+  getRemainingAddablePacks,
+  getMaxPacksForCartEntry,
   roundMoney
 } from '../utils/cart.js';
 
@@ -37,7 +37,7 @@ export const CartProvider = ({ children }) => {
    * while preserving every distinct (productId, packSizeId) entry separately.
    */
   const refreshCart = useCallback(
-    async ({ throwOnError = false } = {}) => {
+    async ({ throwOnError = false, strict = false } = {}) => {
       const currentItems = cartItemsRef.current;
       if (!currentItems || currentItems.length === 0) {
         const empty = buildCartState([]);
@@ -56,13 +56,26 @@ export const CartProvider = ({ children }) => {
 
         let data;
         try {
-          data = await api.validateGuestCart(payload);
+          data = await api.validateGuestCart(payload, strict);
         } catch (firstErr) {
+          // Persist authoritative server stock issues without altering requested counts on HTTP 400
+          if (firstErr?.status === 400 && firstErr?.data?.cart) {
+            const invalidCart = {
+              items: firstErr.data.cart.items || [],
+              grandTotal: roundMoney(firstErr.data.cart.grandTotal),
+              hasIssues: true,
+              issues: Array.isArray(firstErr.data.cart.issues)
+                ? firstErr.data.cart.issues
+                : [firstErr.message]
+            };
+            commitCart(invalidCart);
+          }
+
           // One quick automatic retry on transient 502/503 DB reconnect or network glitch
           const isTransient = firstErr?.status === 502 || firstErr?.status === 503 || firstErr?.name === 'TypeError';
           if (throwOnError && isTransient) {
             await new Promise((r) => setTimeout(r, 150));
-            data = await api.validateGuestCart(payload);
+            data = await api.validateGuestCart(payload, strict);
           } else {
             throw firstErr;
           }
@@ -135,9 +148,33 @@ export const CartProvider = ({ children }) => {
         return false;
       }
 
+      if (matchedOption.availableStock <= 0) {
+        error(`"${normalized.name} (${matchedOption.label})" is currently out of stock.`);
+        return false;
+      }
+
+      const currentItems = [...cartItemsRef.current];
+      const remainingAddable = getRemainingAddablePacks(normalized, matchedOption, currentItems);
+      if (remainingAddable <= 0) {
+        error(
+          `Maximum available stock (${matchedOption.availableStock} ${
+            matchedOption.availableStock === 1 ? 'pack' : 'packs'
+          }) for "${normalized.name} (${matchedOption.label})" is already in your cart.`
+        );
+        return false;
+      }
+
+      if (packsToAdd > remainingAddable) {
+        error(
+          `Only ${remainingAddable} more ${
+            remainingAddable === 1 ? 'pack' : 'packs'
+          } available for "${normalized.name} (${matchedOption.label})" (max ${matchedOption.availableStock} total).`
+        );
+        return false;
+      }
+
       const packSizeId = matchedOption.packSizeId;
       const cartItemKey = `${normalized._id}::${packSizeId}`;
-      const currentItems = [...cartItemsRef.current];
 
       // Match ONLY when BOTH productId AND packSizeId match
       const existingIndex = currentItems.findIndex(
@@ -162,6 +199,8 @@ export const CartProvider = ({ children }) => {
           packSize: matchedOption.label,
           pricePerPack: matchedOption.price,
           numberOfPacks: updatedPacks,
+          availableStock: matchedOption.availableStock,
+          hasPackSpecificStock: matchedOption.stock !== null && matchedOption.stock !== undefined,
           subtotal: roundMoney(matchedOption.price * updatedPacks),
           product: normalized
         };
@@ -175,25 +214,21 @@ export const CartProvider = ({ children }) => {
           packSize: matchedOption.label,
           pricePerPack: matchedOption.price,
           numberOfPacks: packsToAdd,
+          availableStock: matchedOption.availableStock,
+          hasPackSpecificStock: matchedOption.stock !== null && matchedOption.stock !== undefined,
           subtotal: roundMoney(matchedOption.price * packsToAdd),
           product: normalized
         });
       }
 
-      // Check aggregate convertible stock across all pack sizes of this product
-      const totalRequestedUnits = getTotalRequestedUnitsForProduct(
-        candidateItems,
-        normalized._id,
-        normalized.measurementUnit
-      );
-      if (totalRequestedUnits !== null && totalRequestedUnits > normalized.stockQuantity) {
-        error(
-          `Available stock for "${normalized.name}" is ${normalized.stockQuantity} ${normalized.measurementUnit}.`
-        );
-        return false;
-      }
-
       const nextCart = buildCartState(candidateItems);
+      if (nextCart.hasIssues) {
+        const relevantIssue = nextCart.issues.find((msg) => msg.includes(normalized.name));
+        if (relevantIssue) {
+          error(relevantIssue);
+          return false;
+        }
+      }
       commitCart(nextCart);
       success(`Added ${packsToAdd} × ${matchedOption.label} (${normalized.name}) to cart!`);
       return true;
@@ -208,16 +243,32 @@ export const CartProvider = ({ children }) => {
   const updatePacks = useCallback(
     (cartItemKey, nextPacks) => {
       const parsedPacks = Math.floor(Number(nextPacks));
-      if (!Number.isInteger(parsedPacks) || parsedPacks < 1) {
-        return;
+      if (!Number.isInteger(parsedPacks) || parsedPacks < 1 || Number(nextPacks) !== parsedPacks) {
+        error('Quantity must be at least 1 pack.');
+        return false;
       }
 
       const currentItems = [...cartItemsRef.current];
       const existingIndex = currentItems.findIndex((item) => item.cartItemKey === cartItemKey);
-      if (existingIndex === -1) return;
+      if (existingIndex === -1) return false;
 
       const existingItem = currentItems[existingIndex];
-      const existingPacks = Number(existingItem.numberOfPacks ?? existingItem.packs);
+      const maxAllowed = getMaxPacksForCartEntry(existingItem, currentItems);
+
+      if (maxAllowed <= 0) {
+        error(`"${existingItem.productName} (${existingItem.packSize})" is currently out of stock.`);
+        return false;
+      }
+
+      if (parsedPacks > maxAllowed) {
+        error(
+          `Only ${maxAllowed} ${
+            maxAllowed === 1 ? 'pack is' : 'packs are'
+          } available in stock for "${existingItem.productName} (${existingItem.packSize})".`
+        );
+        return false;
+      }
+
       const candidateItems = [...currentItems];
       candidateItems[existingIndex] = {
         ...existingItem,
@@ -226,29 +277,8 @@ export const CartProvider = ({ children }) => {
         subtotal: roundMoney((existingItem.pricePerPack ?? existingItem.packPrice) * parsedPacks)
       };
 
-      // When increasing packs, verify convertible aggregate stock
-      if (parsedPacks > existingPacks && existingItem.product) {
-        const label = existingItem.packSize || existingItem.packLabel;
-        const unitAmt = parsePackAmountInProductUnit(
-          label,
-          existingItem.product.measurementUnit
-        );
-        if (unitAmt !== null) {
-          const totalUnits = getTotalRequestedUnitsForProduct(
-            candidateItems,
-            existingItem.productId,
-            existingItem.product.measurementUnit
-          );
-          if (totalUnits !== null && totalUnits > existingItem.product.stockQuantity) {
-            error(
-              `Available stock for "${existingItem.product.name}" is ${existingItem.product.stockQuantity} ${existingItem.product.measurementUnit}.`
-            );
-            return;
-          }
-        }
-      }
-
       commitCart(buildCartState(candidateItems));
+      return true;
     },
     [commitCart, error]
   );

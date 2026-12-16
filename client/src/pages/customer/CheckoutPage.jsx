@@ -434,8 +434,8 @@ export const CheckoutPage = () => {
         return;
       }
 
-      // Authoritative backend validation: recalculates all prices, pack options, and totals from MongoDB
-      const latestCart = await refreshCart({ throwOnError: true });
+      // Authoritative strict backend validation: verifies live MongoDB stock, pack options, and prices right before WhatsApp redirect
+      const latestCart = await refreshCart({ throwOnError: true, strict: true });
 
       if (!latestCart || latestCart.items.length === 0) {
         const msg = 'Your cart is empty. Please add products before placing an order.';
@@ -451,7 +451,6 @@ export const CheckoutPage = () => {
           'Some items in your cart have stock or pack-size updates. Please review your cart.';
         setOrderError(msg);
         toastError(msg);
-        navigate('/cart');
         return;
       }
 
@@ -569,10 +568,19 @@ export const CheckoutPage = () => {
         <h2 className="text-xl font-display font-bold text-gray-900 mb-2">
           Cart Verification Required
         </h2>
-        <p className="text-xs text-gray-600 mb-4">
-          {issues?.[0] ||
-            'One or more items in your cart are unavailable or need pack-size verification before placing an order.'}
-        </p>
+        <div className="text-xs text-gray-600 mb-5 space-y-1.5">
+          {Array.isArray(issues) && issues.length > 0 ? (
+            issues.map((issueMsg, idx) => (
+              <p key={idx} className="font-semibold text-amber-900">
+                {issueMsg}
+              </p>
+            ))
+          ) : (
+            <p>
+              One or more items in your cart are unavailable or exceed available stock. Please update your cart before placing an order.
+            </p>
+          )}
+        </div>
         <Link
           to="/cart"
           className="inline-flex items-center gap-2 px-6 py-2.5 bg-mango-600 hover:bg-mango-700 text-white rounded-xl text-sm font-semibold transition"

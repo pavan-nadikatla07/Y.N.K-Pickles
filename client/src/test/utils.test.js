@@ -14,6 +14,8 @@ import { reverseGeocodeCoordinates } from '../utils/googleMapsLoader.js';
 import {
   GUEST_CART_STORAGE_KEY,
   getEffectivePurchaseOptions,
+  getRemainingAddablePacks,
+  getMaxPacksForCartEntry,
   parsePackAmountInProductUnit,
   buildCartState,
   loadGuestCartFromStorage,
@@ -76,11 +78,33 @@ describe('Predefined Pack Options & Separate Pack-Size Cart Items', () => {
   it('returns admin-configured options with packSizeId and safe fallback for legacy products', () => {
     const opts = getEffectivePurchaseOptions(mangoProduct);
     expect(opts).toHaveLength(3);
-    expect(opts[0]).toEqual({ _id: 'opt-100', packSizeId: 'opt-100', label: '100 g', price: 80 });
-    expect(opts[1]).toEqual({ _id: 'opt-500', packSizeId: 'opt-500', label: '500 g', price: 150 });
+    expect(opts[0]).toMatchObject({
+      _id: 'opt-100',
+      packSizeId: 'opt-100',
+      label: '100 g',
+      price: 80,
+      availableStock: 100,
+      isInStock: true
+    });
+    expect(opts[1]).toMatchObject({
+      _id: 'opt-500',
+      packSizeId: 'opt-500',
+      label: '500 g',
+      price: 150,
+      availableStock: 20,
+      isInStock: true
+    });
 
     const fallback = getEffectivePurchaseOptions(legacyProduct);
-    expect(fallback).toEqual([{ _id: 'default', packSizeId: 'default', label: '1kg', price: 260 }]);
+    expect(fallback).toHaveLength(1);
+    expect(fallback[0]).toMatchObject({
+      _id: 'default',
+      packSizeId: 'default',
+      label: '1kg',
+      price: 260,
+      availableStock: 10,
+      isInStock: true
+    });
   });
 
   it('converts pack size labels cleanly into product inventory unit', () => {
@@ -365,5 +389,72 @@ describe('WhatsApp Message Generation & URL Encoding', () => {
     } finally {
       delete window.google;
     }
+  });
+});
+
+describe('Strict Pack-Size Stock Limit Enforcement Utilities', () => {
+  const mangoProduct = {
+    _id: 'prod-stock-1',
+    name: 'Mango Pickle',
+    measurementUnit: 'kg',
+    price: 120,
+    priceBasis: 1,
+    priceBasisUnit: '250 g',
+    availableQuantities: [
+      { _id: 'opt-250', label: '250 g', price: 120, stock: 10 },
+      { _id: 'opt-500', label: '500 g', price: 220, stock: 5 },
+      { _id: 'opt-1kg', label: '1 kg', price: 420, stock: 3 },
+      { _id: 'opt-0', label: '100 g', price: 60, stock: 0 }
+    ],
+    stockQuantity: 18,
+    isActive: true,
+    isStockAvailable: true
+  };
+
+  it('resolves independent stock per pack size and accounts for existing cart packs', () => {
+    const options = getEffectivePurchaseOptions(mangoProduct);
+    expect(options.find((o) => o.packSizeId === 'opt-250').availableStock).toBe(10);
+    expect(options.find((o) => o.packSizeId === 'opt-500').availableStock).toBe(5);
+    expect(options.find((o) => o.packSizeId === 'opt-1kg').availableStock).toBe(3);
+    expect(options.find((o) => o.packSizeId === 'opt-0').availableStock).toBe(0);
+
+    const opt500 = options.find((o) => o.packSizeId === 'opt-500');
+    const opt250 = options.find((o) => o.packSizeId === 'opt-250');
+
+    // Already 3 packs of 500g in cart -> remaining 500g = 2, while 250g still has all 10!
+    const existingCart = [
+      { productId: 'prod-stock-1', packSizeId: 'opt-500', packSize: '500 g', numberOfPacks: 3, product: mangoProduct }
+    ];
+    expect(getRemainingAddablePacks(mangoProduct, opt500, existingCart)).toBe(2);
+    expect(getRemainingAddablePacks(mangoProduct, opt250, existingCart)).toBe(10);
+    expect(getMaxPacksForCartEntry(existingCart[0], existingCart)).toBe(5);
+  });
+
+  it('allows quantity within stock (10->5, 5->5) and blocks quantities exceeding stock (5->6) or zero stock', () => {
+    const liveMap = new Map([['prod-stock-1', mangoProduct]]);
+
+    const okState = buildCartState(
+      [
+        { productId: 'prod-stock-1', packSizeId: 'opt-250', numberOfPacks: 5 },
+        { productId: 'prod-stock-1', packSizeId: 'opt-500', numberOfPacks: 5 }
+      ],
+      liveMap
+    );
+    expect(okState.hasIssues).toBe(false);
+    expect(okState.grandTotal).toBe(5 * 120 + 5 * 220);
+
+    const overState = buildCartState(
+      [{ productId: 'prod-stock-1', packSizeId: 'opt-500', numberOfPacks: 6 }],
+      liveMap
+    );
+    expect(overState.hasIssues).toBe(true);
+    expect(overState.issues[0]).toContain('Only 5 packs are available');
+
+    const zeroState = buildCartState(
+      [{ productId: 'prod-stock-1', packSizeId: 'opt-0', numberOfPacks: 1 }],
+      liveMap
+    );
+    expect(zeroState.hasIssues).toBe(true);
+    expect(zeroState.issues[0]).toContain('out of stock');
   });
 });

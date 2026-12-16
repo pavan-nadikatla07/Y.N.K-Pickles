@@ -29,9 +29,40 @@ const resolveStableOptionId = (opt) => {
   return String(opt.label).trim().toLowerCase();
 };
 
+const parseExplicitPackStock = (rawStock) => {
+  if (rawStock === null || rawStock === undefined || String(rawStock).trim() === '') {
+    return null;
+  }
+  const num = Number(rawStock);
+  if (!Number.isFinite(num)) return null;
+  return Math.max(0, Math.floor(num));
+};
+
 /**
- * Returns authoritative predefined purchase options for a product.
- * Falls back to a single deterministic option for legacy products without availableQuantities.
+ * Resolves purchasable pack count limit for an option:
+ * - If pack-level `stock` is explicitly set (>= 0), enforces it independently per pack size.
+ * - Otherwise preserves legacy product-level `stockQuantity` compatibility.
+ */
+export const resolveOptionMaxPacks = (product, optionLabel, explicitPackStock = null) => {
+  if (!product || product.isActive === false) return 0;
+
+  if (explicitPackStock !== null) {
+    return Math.max(0, Math.floor(Number(explicitPackStock) || 0));
+  }
+
+  const stockQty = Number(product.stockQuantity) || 0;
+  if (stockQty <= 0 || product.isStockAvailable === false) return 0;
+
+  const unitAmt = parsePackAmountInProductUnit(optionLabel, product.measurementUnit);
+  if (unitAmt !== null && unitAmt > 0) {
+    return Math.max(0, Math.floor((stockQty + 1e-9) / unitAmt));
+  }
+  return Math.max(0, Math.floor(stockQty));
+};
+
+/**
+ * Returns authoritative predefined purchase options for a product,
+ * including pack-specific stock availability (`availableStock`).
  */
 export const getEffectivePurchaseOptions = (product) => {
   if (!product) return [];
@@ -41,11 +72,16 @@ export const getEffectivePurchaseOptions = (product) => {
       .filter((opt) => opt && opt.label && Number(opt.price) > 0)
       .map((opt) => {
         const stableId = resolveStableOptionId(opt);
+        const explicitStock = parseExplicitPackStock(opt.stock);
+        const availableStock = resolveOptionMaxPacks(product, opt.label, explicitStock);
         return {
           _id: stableId,
           packSizeId: stableId,
           label: String(opt.label).trim(),
-          price: roundMoney(opt.price)
+          price: roundMoney(opt.price),
+          stock: explicitStock,
+          availableStock,
+          isInStock: product.isActive !== false && availableStock > 0
         };
       });
   }
@@ -58,13 +94,17 @@ export const getEffectivePurchaseOptions = (product) => {
   const fallbackLabel =
     (product.priceBasisUnit && String(product.priceBasisUnit).trim()) ||
     (basis > 1 ? `${basis} ${unit}` : `1 ${unit}`);
+  const availableStock = resolveOptionMaxPacks(product, fallbackLabel, null);
 
   return [
     {
       _id: 'default',
       packSizeId: 'default',
       label: fallbackLabel,
-      price: basePrice
+      price: basePrice,
+      stock: null,
+      availableStock,
+      isInStock: product.isActive !== false && availableStock > 0
     }
   ];
 };
@@ -103,12 +143,13 @@ export const parsePackAmountInProductUnit = (packLabel, productMeasurementUnit) 
 /**
  * Validates and recalculates a guest pack-based cart strictly against live MongoDB products.
  * Preserves each distinct (productId, packSizeId) combination as a separate cart item.
- * Never trusts frontend prices, subtotals, or pack labels.
+ * Never trusts frontend prices, subtotals, pack labels, or stock values.
  */
 export const validateGuestCartItems = (requestedItems = [], productsById = new Map()) => {
   const validatedItems = [];
   const issues = [];
-  const productRequestedUnits = new Map();
+  const legacyProductRequestedUnits = new Map();
+  const packRequestedTotals = new Map();
   let grandTotal = 0;
 
   const resolvedRows = [];
@@ -120,7 +161,7 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
     const numberOfPacks = Number(reqItem.numberOfPacks ?? reqItem.packs);
 
     if (!Number.isInteger(numberOfPacks) || numberOfPacks < 1) {
-      issues.push('All cart items must have at least 1 pack.');
+      issues.push('All cart items must have at least 1 valid whole-number pack.');
       continue;
     }
 
@@ -135,6 +176,7 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
         reqPackSizeId: String(reqItem.packSizeId || reqItem.optionId || ''),
         reqPackSize: String(reqItem.packSize || reqItem.packLabel || ''),
         numberOfPacks,
+        availableStock: 0,
         subtotal: 0,
         hasIssue: true,
         issueReason: 'Product unavailable'
@@ -142,7 +184,6 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
       continue;
     }
 
-    const isAvailable = product.isActive && product.stockQuantity > 0 && product.isStockAvailable !== false;
     const options = getEffectivePurchaseOptions(product);
     const reqPackSizeId = String(reqItem.packSizeId || reqItem.optionId || '').trim();
     const reqPackSize = String(reqItem.packSize || reqItem.packLabel || '').trim();
@@ -168,6 +209,7 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
         reqPackSizeId,
         reqPackSize,
         numberOfPacks,
+        availableStock: 0,
         subtotal: 0,
         hasIssue: true,
         issueReason: 'Pack size no longer available'
@@ -175,8 +217,16 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
       continue;
     }
 
-    if (!isAvailable) {
-      issues.push(`"${product.name}" is currently out of stock.`);
+    const availableStock = matchedOption.availableStock;
+    const isPackSpecific = matchedOption.stock !== null && matchedOption.stock !== undefined;
+    const packKey = `${productId}::${matchedOption.packSizeId}`;
+
+    if (availableStock <= 0) {
+      issues.push(
+        isPackSpecific
+          ? `"${product.name} (${matchedOption.label})" is currently out of stock.`
+          : `"${product.name}" is currently out of stock.`
+      );
       resolvedRows.push({
         productId,
         product,
@@ -184,6 +234,7 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
         reqPackSizeId: matchedOption.packSizeId,
         reqPackSize: matchedOption.label,
         numberOfPacks,
+        availableStock: 0,
         subtotal: roundMoney(matchedOption.price * numberOfPacks),
         hasIssue: true,
         issueReason: 'Out of stock'
@@ -191,13 +242,19 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
       continue;
     }
 
-    const unitAmount = parsePackAmountInProductUnit(matchedOption.label, product.measurementUnit);
-    if (unitAmount !== null) {
-      const prevUnits = productRequestedUnits.get(productId) || 0;
-      productRequestedUnits.set(
-        productId,
-        Math.round((prevUnits + unitAmount * numberOfPacks) * 1000) / 1000
-      );
+    // Track total packs requested per (productId, packSizeId) to catch split duplicate payloads
+    packRequestedTotals.set(packKey, (packRequestedTotals.get(packKey) || 0) + numberOfPacks);
+
+    let unitAmount = null;
+    if (!isPackSpecific) {
+      unitAmount = parsePackAmountInProductUnit(matchedOption.label, product.measurementUnit);
+      if (unitAmount !== null) {
+        const prevUnits = legacyProductRequestedUnits.get(productId) || 0;
+        legacyProductRequestedUnits.set(
+          productId,
+          Math.round((prevUnits + unitAmount * numberOfPacks) * 1000) / 1000
+        );
+      }
     }
 
     resolvedRows.push({
@@ -207,6 +264,9 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
       reqPackSizeId: matchedOption.packSizeId,
       reqPackSize: matchedOption.label,
       numberOfPacks,
+      availableStock,
+      isPackSpecific,
+      packKey,
       unitAmount,
       subtotal: roundMoney(matchedOption.price * numberOfPacks),
       hasIssue: false,
@@ -219,12 +279,33 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
     let hasStockIssue = row.hasIssue;
     let stockIssueReason = row.issueReason;
 
-    if (!hasStockIssue && product) {
-      const totalRequested = productRequestedUnits.get(row.productId);
-      if (totalRequested !== undefined && totalRequested > product.stockQuantity) {
+    if (!hasStockIssue && product && row.option) {
+      const totalPacksForOption = packRequestedTotals.get(row.packKey) || row.numberOfPacks;
+
+      if (row.isPackSpecific) {
+        if (totalPacksForOption > row.availableStock) {
+          hasStockIssue = true;
+          stockIssueReason = `Max available: ${row.availableStock} ${row.availableStock === 1 ? 'pack' : 'packs'} (requested ${totalPacksForOption})`;
+          const msg = `"${product.name} (${row.option.label})": Only ${row.availableStock} ${
+            row.availableStock === 1 ? 'pack is' : 'packs are'
+          } available in stock (requested: ${totalPacksForOption}). Please update your cart.`;
+          if (!issues.includes(msg)) issues.push(msg);
+        }
+      } else if (row.unitAmount !== null) {
+        const totalRequested = legacyProductRequestedUnits.get(row.productId);
+        if (totalRequested !== undefined && totalRequested > product.stockQuantity) {
+          hasStockIssue = true;
+          stockIssueReason = `Max available: ${row.availableStock} ${row.availableStock === 1 ? 'pack' : 'packs'} (${product.stockQuantity} ${product.measurementUnit} total)`;
+          const msg = `"${product.name} (${row.option.label})" exceeds available stock (maximum ${row.availableStock} ${
+            row.availableStock === 1 ? 'pack' : 'packs'} / ${product.stockQuantity} ${product.measurementUnit}). Please update your cart.`;
+          if (!issues.includes(msg)) issues.push(msg);
+        }
+      } else if (totalPacksForOption > row.availableStock) {
         hasStockIssue = true;
-        stockIssueReason = `Exceeds available stock (${product.stockQuantity} ${product.measurementUnit})`;
-        const msg = `"${product.name}" total requested quantity (${totalRequested} ${product.measurementUnit}) exceeds available stock (${product.stockQuantity} ${product.measurementUnit}).`;
+        stockIssueReason = `Max available: ${row.availableStock} ${row.availableStock === 1 ? 'pack' : 'packs'} (requested ${totalPacksForOption})`;
+        const msg = `"${product.name} (${row.option.label})": Only ${row.availableStock} ${
+          row.availableStock === 1 ? 'pack is' : 'packs are'
+        } available in stock (requested: ${totalPacksForOption}).`;
         if (!issues.includes(msg)) issues.push(msg);
       }
     }
@@ -250,6 +331,8 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
       packPrice: pricePerPack,
       numberOfPacks: row.numberOfPacks,
       packs: row.numberOfPacks,
+      availableStock: row.availableStock,
+      hasPackSpecificStock: Boolean(row.isPackSpecific),
       subtotal: row.subtotal,
       hasStockIssue,
       stockIssueReason,
@@ -266,7 +349,9 @@ export const validateGuestCartItems = (requestedItems = [], productsById = new M
             availableQuantities: getEffectivePurchaseOptions(product),
             stockQuantity: product.stockQuantity,
             isActive: product.isActive,
-            isStockAvailable: product.stockQuantity > 0 && product.isStockAvailable !== false
+            isStockAvailable:
+              product.isActive !== false &&
+              getEffectivePurchaseOptions(product).some((o) => o.availableStock > 0)
           }
         : null
     });
@@ -298,12 +383,11 @@ export const calculateCartDetails = (items) => {
       issues.push(`"${product.name}" is currently unavailable and has been marked inactive.`);
     }
 
-    const isAvailable = product.isActive && product.stockQuantity > 0;
     const options = getEffectivePurchaseOptions(product);
     const packSizeId = item.packSizeId ? String(item.packSizeId) : '';
     const matchedOption = packSizeId
       ? options.find((opt) => opt.packSizeId === packSizeId)
-      : null;
+      : options[0] || null;
 
     let subtotal;
     let packSize = item.packSize || '';
@@ -318,12 +402,19 @@ export const calculateCartDetails = (items) => {
       subtotal = calculateItemSubtotal(product, Number(item.quantity));
     }
 
+    const availableStock = matchedOption ? matchedOption.availableStock : Math.floor(product.stockQuantity || 0);
+    const isPackSpecific = Boolean(matchedOption && matchedOption.stock !== null && matchedOption.stock !== undefined);
     const requestedQty = Number(item.quantity);
-    const exceedsStock = requestedQty > product.stockQuantity;
+    const isAvailable = product.isActive && availableStock > 0;
+    const exceedsStock = isPackSpecific
+      ? numberOfPacks > availableStock
+      : requestedQty > product.stockQuantity || numberOfPacks > availableStock;
 
     if (exceedsStock && isAvailable) {
       issues.push(
-        `"${product.name}" stock is limited to ${product.stockQuantity} ${product.measurementUnit} (requested: ${requestedQty} ${product.measurementUnit}).`
+        `"${product.name} (${packSize})": Maximum available stock is ${availableStock} ${
+          availableStock === 1 ? 'pack' : 'packs'
+        } (requested: ${numberOfPacks}).`
       );
     }
 
@@ -342,6 +433,8 @@ export const calculateCartDetails = (items) => {
       packSize,
       pricePerPack,
       numberOfPacks,
+      availableStock,
+      hasPackSpecificStock: isPackSpecific,
       product: {
         _id: product._id,
         name: product.name,
@@ -354,17 +447,17 @@ export const calculateCartDetails = (items) => {
         availableQuantities: options,
         stockQuantity: product.stockQuantity,
         isActive: product.isActive,
-        isStockAvailable: product.stockQuantity > 0
+        isStockAvailable: options.some((o) => o.availableStock > 0)
       },
       quantity: requestedQty,
       subtotal,
       hasStockIssue: exceedsStock || !isAvailable,
       stockIssueReason: !product.isActive
         ? 'Product inactive'
-        : product.stockQuantity <= 0
+        : availableStock <= 0
         ? 'Out of stock'
         : exceedsStock
-        ? `Exceeds stock of ${product.stockQuantity}`
+        ? `Max available: ${availableStock} ${availableStock === 1 ? 'pack' : 'packs'}`
         : null
     });
   }

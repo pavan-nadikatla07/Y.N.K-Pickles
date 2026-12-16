@@ -1,4 +1,5 @@
 import { Product } from '../models/Product.js';
+import { deductOrderStockAtomically, InventoryError } from '../utils/inventoryService.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -71,6 +72,18 @@ const parseAvailableQuantities = (raw) => {
       label,
       price: Math.round(price * 100) / 100
     };
+    if (entry.stock !== undefined && entry.stock !== null && String(entry.stock).trim() !== '') {
+      const parsedPackStock = Number(entry.stock);
+      if (!Number.isFinite(parsedPackStock) || parsedPackStock < 0 || !Number.isInteger(parsedPackStock)) {
+        return {
+          provided: true,
+          error: `Pack option "${label}" stock must be a whole non-negative number of packs.`
+        };
+      }
+      opt.stock = Math.floor(parsedPackStock);
+    } else {
+      opt.stock = null;
+    }
     if (entry._id && /^[0-9a-fA-F]{24}$/.test(String(entry._id))) {
       opt._id = entry._id;
     }
@@ -495,7 +508,18 @@ export const updateProductPrice = async (req, res, next) => {
           message: 'At least one pack price option is required.'
         });
       }
-      product.availableQuantities = parsedOptions.options;
+      product.availableQuantities = parsedOptions.options.map((opt) => {
+        if (opt.stock !== null && opt.stock !== undefined) return opt;
+        const existing = (product.availableQuantities || []).find(
+          (prev) =>
+            (opt._id && String(prev._id) === String(opt._id)) ||
+            String(prev.label || '').trim().toLowerCase() === opt.label.toLowerCase()
+        );
+        return {
+          ...opt,
+          stock: existing && existing.stock !== undefined ? existing.stock : null
+        };
+      });
       product.price = parsedOptions.options[0].price;
       product.priceBasis = 1;
       product.priceBasisUnit = parsedOptions.options[0].label;
@@ -555,20 +579,12 @@ export const updateProductPrice = async (req, res, next) => {
 };
 
 /**
- * Admin: Update stock quantity directly
+ * Admin: Update product stock quantity and/or per-pack-size stock counts directly
  */
 export const updateStock = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { stockQuantity } = req.body;
-
-    const parsedStock = parseFloat(stockQuantity);
-    if (isNaN(parsedStock) || parsedStock < 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Valid non-negative stock quantity is required.'
-      });
-    }
+    const { stockQuantity, packStocks } = req.body;
 
     const product = await Product.findById(id);
     if (!product) {
@@ -578,17 +594,116 @@ export const updateStock = async (req, res, next) => {
       });
     }
 
-    product.stockQuantity = parsedStock;
-    product.isStockAvailable = parsedStock > 0;
+    if (Array.isArray(packStocks) && packStocks.length > 0) {
+      for (const ps of packStocks) {
+        if (!ps || typeof ps !== 'object') {
+          return res.status(400).json({
+            success: false,
+            message: 'Invalid pack stock payload.'
+          });
+        }
+
+        const rawVal = ps.stock;
+        const isUnset = rawVal === null || rawVal === undefined || String(rawVal).trim() === '';
+        let parsedVal = null;
+        if (!isUnset) {
+          const num = Number(rawVal);
+          if (!Number.isFinite(num) || num < 0 || !Number.isInteger(num)) {
+            return res.status(400).json({
+              success: false,
+              message: `Pack stock for "${ps.label || ps.packSizeId || 'option'}" must be a non-negative whole number.`
+            });
+          }
+          parsedVal = Math.floor(num);
+        }
+
+        const targetId = String(ps.packSizeId || ps._id || '').trim();
+        const targetLabel = String(ps.label || '').trim().toLowerCase();
+        const matched = (product.availableQuantities || []).find(
+          (opt) =>
+            (targetId && String(opt._id) === targetId) ||
+            (targetLabel && String(opt.label || '').trim().toLowerCase() === targetLabel)
+        );
+
+        if (!matched) {
+          return res.status(400).json({
+            success: false,
+            message: `Pack size option "${ps.label || targetId}" was not found on "${product.name}".`
+          });
+        }
+
+        matched.stock = parsedVal;
+      }
+    }
+
+    if (stockQuantity !== undefined && stockQuantity !== null && stockQuantity !== '') {
+      const parsedStock = parseFloat(stockQuantity);
+      if (isNaN(parsedStock) || parsedStock < 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Valid non-negative stock quantity is required.'
+        });
+      }
+      product.stockQuantity = parsedStock;
+
+      // If caller explicitly sets legacy stockQuantity=0 without passing packStocks on a pack-tracked product,
+      // zero out all pack stocks as well so setting stock to 0 works uniformly everywhere.
+      if (
+        !Array.isArray(packStocks) &&
+        parsedStock === 0 &&
+        Array.isArray(product.availableQuantities)
+      ) {
+        for (const opt of product.availableQuantities) {
+          if (opt.stock !== null && opt.stock !== undefined) {
+            opt.stock = 0;
+          }
+        }
+      }
+    }
+
+    if (stockQuantity === undefined && (!Array.isArray(packStocks) || packStocks.length === 0)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid non-negative stock quantity or packStocks array is required.'
+      });
+    }
+
     await product.save();
 
     res.status(200).json({
       success: true,
-      message: `Stock updated to ${product.stockQuantity} ${product.measurementUnit}.`,
+      message: `Stock updated for "${product.name}".`,
       product
     });
   } catch (error) {
     next(error);
+  }
+};
+
+/**
+ * Admin: Atomically deduct inventory at the verified WhatsApp order-acceptance stage.
+ * Prevents overselling on concurrent confirmations and prevents duplicate deductions.
+ */
+export const deductStockForAcceptedOrder = async (req, res, next) => {
+  try {
+    const { orderReference, items, notes } = req.body;
+    const result = await deductOrderStockAtomically({
+      orderReference,
+      items,
+      adminId: req.user?._id || null,
+      notes
+    });
+    res.status(200).json(result);
+  } catch (err) {
+    if (err instanceof InventoryError) {
+      return res.status(err.statusCode).json({
+        success: false,
+        code: err.code,
+        message: err.message,
+        details: err.details
+      });
+    }
+    next(err);
   }
 };
 

@@ -9,6 +9,7 @@ import {
   updateProduct,
   updateProductPrice,
   updateStock,
+  deductStockForAcceptedOrder,
   deleteProduct
 } from '../controllers/adminProductController.js';
 import {
@@ -36,6 +37,7 @@ router.post('/products', upload.single('image'), createProduct);
 router.patch('/products/:id', upload.single('image'), updateProduct);
 router.patch('/products/:id/price', updateProductPrice);
 router.patch('/products/:id/stock', updateStock);
+router.post('/stock/deduct-order', deductStockForAcceptedOrder);
 router.delete('/products/:id', deleteProduct);
 
 // WhatsApp Destination Settings

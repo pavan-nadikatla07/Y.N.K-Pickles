@@ -106,7 +106,11 @@ export const api = {
   // Public Guest Storefront Products & Authoritative Cart Validation
   getProducts: (params = '') => request(`/products${params}`),
   getProductById: (id) => request(`/products/${id}`),
-  validateGuestCart: (items) => request('/products/validate-cart', { method: 'POST', body: { items } }),
+  validateGuestCart: (items, strict = false) =>
+    request('/products/validate-cart', {
+      method: 'POST',
+      body: strict ? { items, strict: true } : { items }
+    }),
 
   // Public Settings
   getWhatsAppNumber: () => request('/settings/whatsapp'),
@@ -122,7 +126,15 @@ export const api = {
   createProduct: (formData) => request('/admin/products', { method: 'POST', body: formData }),
   updateProduct: (id, formDataOrJson) => request(`/admin/products/${id}`, { method: 'PATCH', body: formDataOrJson }),
   updateProductPrice: (id, priceData) => request(`/admin/products/${id}/price`, { method: 'PATCH', body: priceData }),
-  updateStock: (id, stockQuantity) => request(`/admin/products/${id}/stock`, { method: 'PATCH', body: { stockQuantity } }),
+  updateStock: (id, stockOrPayload) =>
+    request(`/admin/products/${id}/stock`, {
+      method: 'PATCH',
+      body:
+        typeof stockOrPayload === 'object' && stockOrPayload !== null
+          ? stockOrPayload
+          : { stockQuantity: stockOrPayload }
+    }),
+  deductOrderStock: (payload) => request('/admin/stock/deduct-order', { method: 'POST', body: payload }),
   deleteProduct: (id) => request(`/admin/products/${id}`, { method: 'DELETE' }),
   getAdminWhatsApp: () => request('/admin/settings/whatsapp'),
   updateAdminWhatsApp: (whatsappNumber) => request('/admin/settings/whatsapp', { method: 'PATCH', body: { whatsappNumber } }),

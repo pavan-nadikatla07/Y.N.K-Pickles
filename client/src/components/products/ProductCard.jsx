@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Plus, Minus, ShoppingBag, AlertTriangle, Check } from 'lucide-react';
 import { formatCurrency } from '../../utils/pricing.js';
-import { getEffectivePurchaseOptions } from '../../utils/cart.js';
+import { getEffectivePurchaseOptions, getRemainingAddablePacks } from '../../utils/cart.js';
 import { resolveAssetUrl } from '../../services/api.js';
 import { useCart } from '../../context/CartContext.jsx';
 
@@ -39,8 +39,22 @@ export const ProductCard = ({ product }) => {
     (item) => String(item?.productId || item?.product?._id) === String(product?._id)
   );
 
+  const selectedPackStock = selectedOption ? Number(selectedOption.availableStock ?? 0) : 0;
+  const remainingAddable = selectedOption
+    ? getRemainingAddablePacks(product, selectedOption, cart?.items || [])
+    : 0;
+  const canAddSelected = isAvailable && selectedPackStock > 0 && remainingAddable > 0;
+
+  useEffect(() => {
+    setPacks((prev) => {
+      if (remainingAddable <= 0) return 1;
+      return prev > remainingAddable ? remainingAddable : prev < 1 ? 1 : prev;
+    });
+  }, [selectedPackId, remainingAddable]);
+
   const handleIncrementPacks = () => {
-    setPacks((prev) => prev + 1);
+    if (!canAddSelected) return;
+    setPacks((prev) => (prev < remainingAddable ? prev + 1 : prev));
   };
 
   const handleDecrementPacks = () => {
@@ -48,7 +62,7 @@ export const ProductCard = ({ product }) => {
   };
 
   const handleAddToCart = async () => {
-    if (!isAvailable || !selectedOption) return;
+    if (!canAddSelected || !selectedOption) return;
     const added = await addToCart(product, selectedOption, packs);
     if (added) {
       setPacks(1);
@@ -139,9 +153,24 @@ export const ProductCard = ({ product }) => {
               )}
             </div>
 
-            {isAvailable && (
-              <span className="text-[11px] text-gray-400 font-mono">
-                Stock: {product.stockQuantity} {product.measurementUnit}
+            {selectedOption && (
+              <span
+                data-testid="selected-pack-stock"
+                className={`text-[11px] font-bold ${
+                  !isAvailable || selectedPackStock <= 0
+                    ? 'text-red-600'
+                    : remainingAddable <= 0
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+                }`}
+              >
+                {!isAvailable || selectedPackStock <= 0
+                  ? 'Out of Stock'
+                  : `Available: ${selectedPackStock} ${selectedPackStock === 1 ? 'pack' : 'packs'}${
+                      remainingAddable < selectedPackStock
+                        ? ` (${remainingAddable} left)`
+                        : ''
+                    }`}
               </span>
             )}
           </div>
@@ -160,20 +189,31 @@ export const ProductCard = ({ product }) => {
                 >
                   {packOptions.map((opt) => {
                     const isSelected = selectedOption && selectedOption.packSizeId === opt.packSizeId;
+                    const optOutOfStock = Number(opt.availableStock ?? 0) <= 0;
                     return (
                       <button
                         key={opt.packSizeId}
                         type="button"
                         role="radio"
                         aria-checked={isSelected}
-                        onClick={() => setSelectedPackId(opt.packSizeId)}
+                        onClick={() => {
+                          setSelectedPackId(opt.packSizeId);
+                          setPacks(1);
+                        }}
                         className={`px-2.5 py-2 rounded-xl border text-left transition flex items-center justify-between gap-1 text-xs ${
                           isSelected
-                            ? 'border-mango-600 bg-amber-50 text-mango-900 font-extrabold ring-2 ring-mango-500/20 shadow-2xs'
+                            ? optOutOfStock
+                              ? 'border-red-400 bg-red-50 text-red-900 font-extrabold ring-2 ring-red-400/20 shadow-2xs'
+                              : 'border-mango-600 bg-amber-50 text-mango-900 font-extrabold ring-2 ring-mango-500/20 shadow-2xs'
+                            : optOutOfStock
+                            ? 'border-red-200 bg-red-50/40 text-gray-500 font-semibold'
                             : 'border-cream-200 bg-cream-50/70 hover:bg-cream-100 text-gray-700 font-semibold'
                         }`}
                       >
-                        <span className="truncate">{opt.label}</span>
+                        <span className="truncate">
+                          {opt.label}
+                          {optOutOfStock ? ' (Out)' : ''}
+                        </span>
                         <span className={isSelected ? 'text-mango-700' : 'text-gray-500'}>
                           {formatCurrency(opt.price)}
                         </span>
@@ -183,14 +223,31 @@ export const ProductCard = ({ product }) => {
                 </div>
               </div>
 
-              {/* Controlled Pack Count (+/- buttons only, NO typing) */}
+              {selectedPackStock <= 0 ? (
+                <div
+                  role="alert"
+                  className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-[11px] font-semibold text-red-700"
+                >
+                  "{product.name} ({selectedOption?.label})" is currently out of stock.
+                </div>
+              ) : remainingAddable <= 0 ? (
+                <div
+                  role="status"
+                  className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-semibold text-amber-800"
+                >
+                  Maximum available stock ({selectedPackStock}{' '}
+                  {selectedPackStock === 1 ? 'pack' : 'packs'}) is already in your cart.
+                </div>
+              ) : null}
+
+              {/* Controlled Pack Count (+/- buttons capped strictly at remaining available stock) */}
               <div className="flex items-center justify-between gap-3 bg-cream-50 rounded-2xl px-3 py-2 border border-cream-200">
                 <span className="text-xs font-bold text-gray-700">Packs:</span>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={handleDecrementPacks}
-                    disabled={packs <= 1}
+                    disabled={!canAddSelected || packs <= 1 || loading}
                     className="w-8 h-8 rounded-xl bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-30 transition shadow-2xs"
                     aria-label={`Decrease packs for ${product.name}`}
                   >
@@ -201,13 +258,14 @@ export const ProductCard = ({ product }) => {
                     className="min-w-[28px] text-center font-mono font-black text-sm text-gray-900"
                     data-testid="pack-count"
                   >
-                    {packs}
+                    {canAddSelected ? packs : 0}
                   </span>
 
                   <button
                     type="button"
                     onClick={handleIncrementPacks}
-                    className="w-8 h-8 rounded-xl bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 transition shadow-2xs"
+                    disabled={!canAddSelected || packs >= remainingAddable || loading}
+                    className="w-8 h-8 rounded-xl bg-white text-gray-700 flex items-center justify-center hover:bg-cream-200 disabled:opacity-30 disabled:cursor-not-allowed transition shadow-2xs"
                     aria-label={`Increase packs for ${product.name}`}
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -215,16 +273,20 @@ export const ProductCard = ({ product }) => {
                 </div>
               </div>
 
-              {/* Highlighted Add to Cart Button */}
+              {/* Highlighted Add to Cart Button (disabled when stock is 0 or limit reached) */}
               <button
                 type="button"
                 onClick={handleAddToCart}
-                disabled={loading}
-                className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-mango-500 to-mango-600 hover:from-mango-600 hover:to-mango-700 disabled:opacity-40 text-white font-bold py-2.5 px-4 rounded-xl shadow-sm hover:shadow transition active:scale-[0.99] text-xs"
+                disabled={loading || !canAddSelected}
+                className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-mango-500 to-mango-600 hover:from-mango-600 hover:to-mango-700 disabled:from-gray-200 disabled:to-gray-200 disabled:text-gray-500 disabled:cursor-not-allowed text-white font-bold py-2.5 px-4 rounded-xl shadow-sm hover:shadow transition active:scale-[0.99] text-xs"
               >
                 <ShoppingBag className="w-4 h-4" />
                 <span>
-                  Add to Cart • {packs} × {selectedOption?.label} ({formatCurrency(currentSubtotal)})
+                  {selectedPackStock <= 0
+                    ? 'Out of Stock'
+                    : remainingAddable <= 0
+                    ? `Max Available (${selectedPackStock}) in Cart`
+                    : `Add to Cart • ${packs} × ${selectedOption?.label} (${formatCurrency(currentSubtotal)})`}
                 </span>
               </button>
             </div>

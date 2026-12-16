@@ -221,4 +221,67 @@ describe('Backend Admin Authentication, CORS, Proxy Cookies & Pack Pricing Audit
     expect(waRes.status).toBe(200);
     expect(waRes.body.setting.whatsappNumber).toBe('917989057316');
   });
+
+  it('allows admin per-pack stock updates and enforces HTTP 400 on strict oversized guest cart check & requires admin auth for stock deduction', async () => {
+    vi.spyOn(User, 'findById').mockResolvedValue(adminUser);
+    const adminToken = signToken(adminUser);
+
+    const editableProduct = {
+      _id: '650000000000000000000055',
+      name: 'Special Avakaya',
+      measurementUnit: 'kg',
+      price: 120,
+      priceBasis: 1,
+      priceBasisUnit: '250 g',
+      stockQuantity: 15,
+      isActive: true,
+      isStockAvailable: true,
+      availableQuantities: [
+        { _id: '650000000000000000000061', label: '250 g', price: 120, stock: 10 },
+        { _id: '650000000000000000000062', label: '500 g', price: 220, stock: 5 }
+      ],
+      save: vi.fn().mockResolvedValue(true)
+    };
+
+    vi.spyOn(Product, 'findById').mockResolvedValue(editableProduct);
+
+    const stockUpdateRes = await request(app)
+      .patch('/api/v1/admin/products/650000000000000000000055/stock')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        packStocks: [
+          { packSizeId: '650000000000000000000061', label: '250 g', stock: 12 },
+          { packSizeId: '650000000000000000000062', label: '500 g', stock: 0 }
+        ]
+      });
+    expect(stockUpdateRes.status).toBe(200);
+    expect(editableProduct.availableQuantities[0].stock).toBe(12);
+    expect(editableProduct.availableQuantities[1].stock).toBe(0);
+
+    // Public strict validation must return 400 when 500 g has stock 0
+    vi.spyOn(Product, 'find').mockReturnValue({
+      lean: async () => [editableProduct]
+    });
+
+    const strictFailRes = await request(app)
+      .post('/api/v1/products/validate-cart')
+      .send({
+        strict: true,
+        items: [
+          {
+            productId: '650000000000000000000055',
+            packSizeId: '650000000000000000000062',
+            numberOfPacks: 1
+          }
+        ]
+      });
+    expect(strictFailRes.status).toBe(400);
+    expect(strictFailRes.body.code).toBe('STOCK_VALIDATION_FAILED');
+
+    // Stock deduction endpoint remains strictly protected by admin auth
+    const unauthDeduct = await request(app)
+      .post('/api/v1/admin/stock/deduct-order')
+      .send({ orderReference: 'WA-UNAUTH', items: [] });
+    expect(unauthDeduct.status).toBe(401);
+  });
 });

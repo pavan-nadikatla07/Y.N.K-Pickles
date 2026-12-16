@@ -1,9 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
-import { validateGuestCartItems } from '../utils/pricing.js';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { validateGuestCartItems, getEffectivePurchaseOptions } from '../utils/pricing.js';
 import { validateGuestCart } from '../controllers/productController.js';
 import { addToCart, updateCartItem, removeCartItem } from '../controllers/cartController.js';
+import { deductOrderStockAtomically, InventoryError } from '../utils/inventoryService.js';
 import { Product } from '../models/Product.js';
 import { Cart } from '../models/Cart.js';
+import { StockDeduction } from '../models/StockDeduction.js';
 import { normalizePhone } from '../validators/phoneValidator.js';
 import { calculateLogisticsQuote } from '../utils/logisticsService.js';
 
@@ -290,5 +292,236 @@ describe('Backend Pack-Size Validation, Separate Cart Entries & Tamper Protectio
     expect(outsideQuote.explanation).toContain(
       'Additional delivery charges may apply for deliveries outside Tanuku'
     );
+  });
+
+  describe('Strict Pack-Size Stock Validation, Concurrency & Idempotency', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    const packStockedMango = {
+      _id: '650000000000000000000099',
+      name: 'Pack-Stocked Mango Pickle',
+      slug: 'pack-stocked-mango',
+      imageUrl: 'https://example.com/mango.jpg',
+      measurementUnit: 'kg',
+      price: 120,
+      priceBasis: 1,
+      priceBasisUnit: '250 g',
+      availableQuantities: [
+        { _id: '650000000000000000000101', label: '250 g', price: 120, stock: 10 },
+        { _id: '650000000000000000000102', label: '500 g', price: 220, stock: 5 },
+        { _id: '650000000000000000000103', label: '1 kg', price: 420, stock: 3 },
+        { _id: '650000000000000000000104', label: '100 g', price: 60, stock: 0 }
+      ],
+      stockQuantity: 18,
+      isActive: true,
+      isStockAvailable: true
+    };
+
+    it('enforces independent pack-size stock (stock 10->5 allowed, stock 5->5 allowed, 5->6 blocked, stock 0 blocked)', async () => {
+      const prodMap = new Map([[packStockedMango._id, packStockedMango]]);
+
+      // Order 5 packs of 250g (stock 10) + 5 packs of 500g (stock 5) + 3 packs of 1kg (stock 3) -> ALL ALLOWED
+      const validResult = validateGuestCartItems(
+        [
+          { productId: packStockedMango._id, packSizeId: '650000000000000000000101', numberOfPacks: 5 },
+          { productId: packStockedMango._id, packSizeId: '650000000000000000000102', numberOfPacks: 5 },
+          { productId: packStockedMango._id, packSizeId: '650000000000000000000103', numberOfPacks: 3 }
+        ],
+        prodMap
+      );
+      expect(validResult.hasIssues).toBe(false);
+      expect(validResult.items[0].availableStock).toBe(10);
+      expect(validResult.items[1].availableStock).toBe(5);
+      expect(validResult.items[2].availableStock).toBe(3);
+
+      // 6 packs of 500g (stock 5) -> BLOCKED even though 250g has 10 packs
+      const findSpy = vi.spyOn(Product, 'find').mockReturnValue({
+        lean: async () => [packStockedMango]
+      });
+
+      const makeRes = () => ({
+        statusCode: 200,
+        payload: null,
+        status(code) {
+          this.statusCode = code;
+          return this;
+        },
+        json(data) {
+          this.payload = data;
+          return this;
+        }
+      });
+
+      const exceedRes = makeRes();
+      await validateGuestCart(
+        {
+          body: {
+            strict: true,
+            items: [
+              {
+                productId: packStockedMango._id,
+                packSizeId: '650000000000000000000102',
+                numberOfPacks: 6
+              }
+            ]
+          }
+        },
+        exceedRes,
+        (e) => {
+          throw e;
+        }
+      );
+      expect(exceedRes.statusCode).toBe(400);
+      expect(exceedRes.payload.success).toBe(false);
+      expect(exceedRes.payload.code).toBe('STOCK_VALIDATION_FAILED');
+      expect(exceedRes.payload.message).toContain('Only 5 packs are available');
+
+      // Stock 0 pack option (100 g) -> BLOCKED with 400 in strict checkout mode
+      const zeroRes = makeRes();
+      await validateGuestCart(
+        {
+          body: {
+            strict: true,
+            items: [
+              {
+                productId: packStockedMango._id,
+                packSizeId: '650000000000000000000104',
+                numberOfPacks: 1
+              }
+            ]
+          }
+        },
+        zeroRes,
+        (e) => {
+          throw e;
+        }
+      );
+      expect(zeroRes.statusCode).toBe(400);
+      expect(zeroRes.payload.message).toContain('out of stock');
+
+      findSpy.mockRestore();
+    });
+
+    it('prevents concurrent overselling atomically when two requests ask for 4 packs out of 5, and blocks duplicate order references', async () => {
+      // Simulate single-document atomic conditional state in MongoDB
+      const liveDbProduct = structuredClone(packStockedMango); // 500g stock = 5
+      const deductionRefs = new Set();
+
+      vi.spyOn(StockDeduction, 'create').mockImplementation(async (doc) => {
+        if (deductionRefs.has(doc.orderReference)) {
+          const dupErr = new Error('Duplicate key');
+          dupErr.code = 11000;
+          throw dupErr;
+        }
+        deductionRefs.add(doc.orderReference);
+        return doc;
+      });
+      vi.spyOn(StockDeduction, 'updateOne').mockResolvedValue({ acknowledged: true });
+      vi.spyOn(StockDeduction, 'deleteOne').mockImplementation(async ({ orderReference }) => {
+        deductionRefs.delete(orderReference);
+        return { deletedCount: 1 };
+      });
+
+      vi.spyOn(Product, 'findById').mockImplementation(async () => structuredClone(liveDbProduct));
+      vi.spyOn(Product, 'updateOne').mockResolvedValue({ acknowledged: true });
+      vi.spyOn(Product, 'findOneAndUpdate').mockImplementation(async (filter, update) => {
+        // Simulates MongoDB document lock + conditional `$elemMatch: { _id, stock: { $gte } }` and rollback `$inc`
+        const elem = filter?.availableQuantities?.$elemMatch;
+        const directOptId = filter?.['availableQuantities._id'];
+        if (elem) {
+          const opt = liveDbProduct.availableQuantities.find(
+            (o) => String(o._id) === String(elem._id)
+          );
+          const minRequired = elem.stock?.$gte ?? 0;
+          if (!opt || opt.stock < minRequired) {
+            return null;
+          }
+          const delta = update?.$inc?.['availableQuantities.$.stock'] || 0;
+          opt.stock += delta;
+          liveDbProduct.stockQuantity += update?.$inc?.stockQuantity || 0;
+          return structuredClone(liveDbProduct);
+        }
+        if (directOptId) {
+          const opt = liveDbProduct.availableQuantities.find(
+            (o) => String(o._id) === String(directOptId)
+          );
+          if (!opt) return null;
+          const delta = update?.$inc?.['availableQuantities.$.stock'] || 0;
+          opt.stock += delta;
+          liveDbProduct.stockQuantity += update?.$inc?.stockQuantity || 0;
+          return structuredClone(liveDbProduct);
+        }
+        return null;
+      });
+
+      // Concurrent race: Customer A & Customer B simultaneously request 4 packs each when stock is 5
+      const [outcomeA, outcomeB] = await Promise.allSettled([
+        deductOrderStockAtomically({
+          orderReference: 'WA-RACE-1',
+          items: [
+            { productId: packStockedMango._id, packSizeId: '650000000000000000000102', numberOfPacks: 4 }
+          ]
+        }),
+        deductOrderStockAtomically({
+          orderReference: 'WA-RACE-2',
+          items: [
+            { productId: packStockedMango._id, packSizeId: '650000000000000000000102', numberOfPacks: 4 }
+          ]
+        })
+      ]);
+
+      const fulfilled = [outcomeA, outcomeB].filter((r) => r.status === 'fulfilled');
+      const rejected = [outcomeA, outcomeB].filter((r) => r.status === 'rejected');
+
+      // Strictly ONLY ONE succeeds; second is rejected; remaining stock is 1 (never negative!)
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(rejected[0].reason).toBeInstanceOf(InventoryError);
+      expect(rejected[0].reason.statusCode).toBe(400);
+      expect(rejected[0].reason.code).toBe('INSUFFICIENT_STOCK');
+      expect(rejected[0].reason.message).toContain('only 1 remaining');
+
+      const remaining500gStock = liveDbProduct.availableQuantities.find(
+        (o) => o._id === '650000000000000000000102'
+      ).stock;
+      expect(remaining500gStock).toBe(1);
+      // Independent pack size (250g) stays completely untouched at 10
+      const remaining250gStock = liveDbProduct.availableQuantities.find(
+        (o) => o._id === '650000000000000000000101'
+      ).stock;
+      expect(remaining250gStock).toBe(10);
+
+      // Duplicate order reference MUST fail with 409 and never deduct again
+      const wonRef = fulfilled[0].value.orderReference;
+      await expect(
+        deductOrderStockAtomically({
+          orderReference: wonRef,
+          items: [
+            { productId: packStockedMango._id, packSizeId: '650000000000000000000102', numberOfPacks: 1 }
+          ]
+        })
+      ).rejects.toMatchObject({ statusCode: 409, code: 'DUPLICATE_DEDUCTION' });
+      expect(
+        liveDbProduct.availableQuantities.find((o) => o._id === '650000000000000000000102').stock
+      ).toBe(1);
+
+      // Multi-item batch rollback: Item 1 (1 pack of 250g) + Item 2 (5 packs of 1kg, only 3 available)
+      // Item 1 MUST be rolled back back to 10 when Item 2 fails!
+      await expect(
+        deductOrderStockAtomically({
+          orderReference: 'WA-ROLLBACK-1',
+          items: [
+            { productId: packStockedMango._id, packSizeId: '650000000000000000000101', numberOfPacks: 1 },
+            { productId: packStockedMango._id, packSizeId: '650000000000000000000103', numberOfPacks: 5 }
+          ]
+        })
+      ).rejects.toMatchObject({ statusCode: 400, code: 'INSUFFICIENT_STOCK' });
+      expect(
+        liveDbProduct.availableQuantities.find((o) => o._id === '650000000000000000000101').stock
+      ).toBe(10);
+      expect(getEffectivePurchaseOptions(liveDbProduct).find((o) => o.label === '500 g').availableStock).toBe(1);
+    });
   });
 });

@@ -27,6 +27,14 @@ export const AdminStockPage = () => {
   const [savingId, setSavingId] = useState(null);
   const [togglingActiveId, setTogglingActiveId] = useState(null);
   const [stockInputs, setStockInputs] = useState({});
+  const [packStockInputs, setPackStockInputs] = useState({});
+
+  // Verified WhatsApp Order Acceptance -> Atomic Stock Deduction State
+  const [orderRefInput, setOrderRefInput] = useState('');
+  const [deductProductId, setDeductProductId] = useState('');
+  const [deductPackId, setDeductPackId] = useState('');
+  const [deductPacksCount, setDeductPacksCount] = useState('1');
+  const [deductingOrder, setDeductingOrder] = useState(false);
 
   const fetchProducts = async () => {
     try {
@@ -35,10 +43,18 @@ export const AdminStockPage = () => {
       if (data.success && data.products) {
         setProducts(data.products);
         const initialMap = {};
+        const initialPackMap = {};
         data.products.forEach((p) => {
           initialMap[p._id] = p.stockQuantity;
+          const pMap = {};
+          (p.availableQuantities || []).forEach((opt) => {
+            const optKey = String(opt._id || opt.packSizeId || opt.label);
+            pMap[optKey] = opt.stock !== null && opt.stock !== undefined ? String(opt.stock) : '';
+          });
+          initialPackMap[p._id] = pMap;
         });
         setStockInputs(initialMap);
+        setPackStockInputs(initialPackMap);
       }
     } catch (err) {
       error(err.message || 'Failed to fetch inventory from database.');
@@ -63,28 +79,118 @@ export const AdminStockPage = () => {
 
   const handleSetZeroStock = (product) => {
     setStockInputs((prev) => ({ ...prev, [product._id]: 0 }));
+    if (Array.isArray(product.availableQuantities) && product.availableQuantities.length > 0) {
+      setPackStockInputs((prev) => {
+        const nextForProd = { ...(prev[product._id] || {}) };
+        product.availableQuantities.forEach((opt) => {
+          const optKey = String(opt._id || opt.packSizeId || opt.label);
+          if (nextForProd[optKey] !== '') {
+            nextForProd[optKey] = '0';
+          }
+        });
+        return { ...prev, [product._id]: nextForProd };
+      });
+    }
+  };
+
+  const handlePackStockChange = (productId, optKey, val) => {
+    setPackStockInputs((prev) => ({
+      ...prev,
+      [productId]: {
+        ...(prev[productId] || {}),
+        [optKey]: val
+      }
+    }));
+  };
+
+  const handleAdjustPackStock = (productId, optKey, currentRaw, delta) => {
+    const current = parseInt(currentRaw, 10) || 0;
+    const nextVal = Math.max(0, current + delta);
+    handlePackStockChange(productId, optKey, String(nextVal));
   };
 
   const handleSaveStock = async (product) => {
+    const packMap = packStockInputs[product._id] || {};
+    const options = Array.isArray(product.availableQuantities) ? product.availableQuantities : [];
+    const packStocks = [];
+
+    for (const opt of options) {
+      const optKey = String(opt._id || opt.packSizeId || opt.label);
+      const rawVal = packMap[optKey];
+      if (rawVal === undefined || String(rawVal).trim() === '') {
+        packStocks.push({ packSizeId: optKey, label: opt.label, stock: null });
+      } else {
+        const parsedPack = Number(rawVal);
+        if (!Number.isFinite(parsedPack) || parsedPack < 0 || !Number.isInteger(parsedPack)) {
+          error(`Pack stock for "${product.name} (${opt.label})" must be a whole number >= 0.`);
+          return;
+        }
+        packStocks.push({ packSizeId: optKey, label: opt.label, stock: Math.floor(parsedPack) });
+      }
+    }
+
+    const usesPackStocks = packStocks.some((p) => p.stock !== null);
     const newQty = parseFloat(stockInputs[product._id]);
-    if (isNaN(newQty) || newQty < 0) {
+    if (!usesPackStocks && (isNaN(newQty) || newQty < 0)) {
       error('Please enter a valid non-negative stock quantity.');
       return;
     }
 
     try {
       setSavingId(product._id);
-      const data = await api.updateStock(product._id, newQty);
+      const payload = usesPackStocks
+        ? { packStocks }
+        : { stockQuantity: newQty, ...(packStocks.length > 0 ? { packStocks } : {}) };
+      const data = await api.updateStock(product._id, payload);
       if (data.success) {
-        success(
-          `Stock for "${product.name}" updated to ${newQty} ${product.measurementUnit} (saved in MongoDB).`
-        );
+        success(`Stock for "${product.name}" saved in MongoDB.`);
         fetchProducts();
       }
     } catch (err) {
       error(err.message || 'Failed to update stock quantity.');
     } finally {
       setSavingId(null);
+    }
+  };
+
+  const handleDeductAcceptedOrder = async (e) => {
+    e.preventDefault();
+    if (!orderRefInput.trim()) {
+      error('Enter a unique WhatsApp order reference ID (e.g. WA-1042) before deducting stock.');
+      return;
+    }
+    if (!deductProductId) {
+      error('Select a pickle product.');
+      return;
+    }
+    const packs = Number(deductPacksCount);
+    if (!Number.isInteger(packs) || packs < 1) {
+      error('Packs ordered must be a positive whole number.');
+      return;
+    }
+
+    try {
+      setDeductingOrder(true);
+      const res = await api.deductOrderStock({
+        orderReference: orderRefInput.trim(),
+        items: [
+          {
+            productId: deductProductId,
+            packSizeId: deductPackId || undefined,
+            numberOfPacks: packs
+          }
+        ]
+      });
+      if (res.success) {
+        success(`Verified order ${res.orderReference} deducted ${packs} pack(s) atomically.`);
+        setOrderRefInput('');
+        setDeductPacksCount('1');
+        fetchProducts();
+      }
+    } catch (err) {
+      error(err.message || 'Could not deduct stock for order.');
+    } finally {
+      setDeductingOrder(false);
     }
   };
 
@@ -243,9 +349,20 @@ export const AdminStockPage = () => {
           filtered.map((product) => {
             const currentVal = stockInputs[product._id];
             const parsedCurrentVal = parseFloat(currentVal);
+            const productPackMap = packStockInputs[product._id] || {};
+            const packChanged = (product.availableQuantities || []).some((opt) => {
+              const optKey = String(opt._id || opt.packSizeId || opt.label);
+              const savedRaw = opt.stock !== null && opt.stock !== undefined ? String(opt.stock) : '';
+              return (productPackMap[optKey] ?? '') !== savedRaw;
+            });
             const hasChanged =
-              !isNaN(parsedCurrentVal) && parsedCurrentVal !== product.stockQuantity;
-            const isOutOfStock = product.stockQuantity <= 0;
+              packChanged || (!isNaN(parsedCurrentVal) && parsedCurrentVal !== product.stockQuantity);
+            const hasPackStockMode = (product.availableQuantities || []).some(
+              (opt) => opt.stock !== null && opt.stock !== undefined
+            );
+            const isOutOfStock = hasPackStockMode
+              ? product.availableQuantities.every((opt) => Number(opt.stock ?? 0) <= 0)
+              : product.stockQuantity <= 0;
             const deltaStep = product.measurementUnit === 'g' ? 500 : 5;
 
             return (
@@ -342,8 +459,66 @@ export const AdminStockPage = () => {
                   </span>
                 </div>
 
-                {/* Quick Adjustment Controls */}
-                <div className="space-y-2">
+                {/* Quick Adjustment & Per-Pack Stock Controls */}
+                <div className="space-y-2.5">
+                  {Array.isArray(product.availableQuantities) && product.availableQuantities.length > 0 && (
+                    <div className="space-y-2 p-3 rounded-2xl bg-amber-50/50 border border-amber-200/80">
+                      <span className="block text-[10px] font-bold uppercase tracking-wider text-amber-900">
+                        Individual Pack-Size Stock (Packs)
+                      </span>
+                      <div className="space-y-1.5">
+                        {product.availableQuantities.map((opt) => {
+                          const optKey = String(opt._id || opt.packSizeId || opt.label);
+                          const valStr = productPackMap[optKey] ?? '';
+                          return (
+                            <div
+                              key={optKey}
+                              className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-xl border border-stone-200"
+                            >
+                              <span className="text-xs font-extrabold text-stone-800">{opt.label}</span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdjustPackStock(product._id, optKey, valStr, -1)}
+                                  className="w-6 h-6 rounded-md bg-stone-100 hover:bg-stone-200 text-stone-700 flex items-center justify-center text-xs font-bold"
+                                  aria-label={`Decrease ${product.name} ${opt.label} stock`}
+                                >
+                                  -
+                                </button>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="1"
+                                  placeholder="Packs"
+                                  value={valStr}
+                                  onChange={(e) => handlePackStockChange(product._id, optKey, e.target.value)}
+                                  aria-label={`${product.name} ${opt.label} stock`}
+                                  className="w-16 px-2 py-1 rounded-lg bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-center text-stone-900"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdjustPackStock(product._id, optKey, valStr, 1)}
+                                  className="w-6 h-6 rounded-md bg-stone-100 hover:bg-stone-200 text-stone-700 flex items-center justify-center text-xs font-bold"
+                                  aria-label={`Increase ${product.name} ${opt.label} stock`}
+                                >
+                                  +
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePackStockChange(product._id, optKey, '0')}
+                                  className="px-1.5 py-0.5 rounded bg-red-50 hover:bg-red-100 text-red-700 text-[10px] font-bold"
+                                  title={`Mark ${opt.label} out of stock`}
+                                >
+                                  0
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="flex items-center gap-1.5 text-xs">
                     <span className="text-[11px] font-bold text-stone-500">Quick Steps:</span>
                     <button
@@ -373,17 +548,20 @@ export const AdminStockPage = () => {
                   {/* Quantity Input & Save Button */}
                   <div className="pt-2 border-t border-stone-100 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
-                      <span className="text-xs font-bold text-stone-600">New Quantity:</span>
+                      <span className="text-xs font-bold text-stone-600">
+                        {hasPackStockMode ? 'Total Packs:' : 'New Quantity:'}
+                      </span>
                       <input
                         type="number"
                         min="0"
                         step="any"
                         value={currentVal !== undefined ? currentVal : ''}
                         onChange={(e) => handleStockChange(product._id, e.target.value)}
-                        className="w-24 px-3 py-1.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        disabled={Object.values(productPackMap).some((v) => String(v).trim() !== '')}
+                        className="w-24 px-3 py-1.5 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500 disabled:opacity-60"
                       />
                       <span className="text-xs font-mono font-bold text-stone-500">
-                        {product.measurementUnit}
+                        {hasPackStockMode ? 'packs' : product.measurementUnit}
                       </span>
                     </div>
 
@@ -405,6 +583,98 @@ export const AdminStockPage = () => {
             );
           })
         )}
+      </div>
+
+      {/* Verified WhatsApp Order Acceptance -> Atomic Stock Deduction Panel */}
+      <div className="bg-white rounded-3xl border border-stone-200/90 p-5 sm:p-6 shadow-2xs space-y-4">
+        <div>
+          <h2 className="text-base font-display font-black text-stone-900">
+            Confirm Verified WhatsApp Order &amp; Deduct Stock
+          </h2>
+          <p className="text-xs text-stone-500 mt-0.5">
+            Opening WhatsApp on checkout never deducts inventory automatically. Once you verify an order on WhatsApp, record its unique Order Reference here to deduct stock atomically (duplicate references are blocked).
+          </p>
+        </div>
+
+        <form onSubmit={handleDeductAcceptedOrder} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+          <div className="sm:col-span-3">
+            <label className="block text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">
+              Order Reference *
+            </label>
+            <input
+              type="text"
+              value={orderRefInput}
+              onChange={(e) => setOrderRefInput(e.target.value)}
+              placeholder="e.g. WA-1042"
+              className="w-full px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-stone-900"
+            />
+          </div>
+
+          <div className="sm:col-span-4">
+            <label className="block text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">
+              Pickle Product *
+            </label>
+            <select
+              value={deductProductId}
+              onChange={(e) => {
+                const nextProdId = e.target.value;
+                setDeductProductId(nextProdId);
+                const found = products.find((p) => p._id === nextProdId);
+                const firstOpt = found?.availableQuantities?.[0];
+                setDeductPackId(firstOpt ? String(firstOpt._id || firstOpt.packSizeId || '') : '');
+              }}
+              className="w-full px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-bold text-stone-900"
+            >
+              <option value="">Select product...</option>
+              {products.map((p) => (
+                <option key={p._id} value={p._id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:col-span-2">
+            <label className="block text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">
+              Pack Size
+            </label>
+            <select
+              value={deductPackId}
+              onChange={(e) => setDeductPackId(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-bold text-stone-900"
+            >
+              {(products.find((p) => p._id === deductProductId)?.availableQuantities || []).map((opt) => (
+                <option key={opt._id || opt.label} value={String(opt._id || opt.packSizeId || '')}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:col-span-1">
+            <label className="block text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">
+              Packs
+            </label>
+            <input
+              type="number"
+              min="1"
+              step="1"
+              value={deductPacksCount}
+              onChange={(e) => setDeductPacksCount(e.target.value)}
+              className="w-full px-2.5 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs font-mono font-bold text-stone-900"
+            />
+          </div>
+
+          <div className="sm:col-span-2">
+            <button
+              type="submit"
+              disabled={deductingOrder}
+              className="w-full px-4 py-2 rounded-xl bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white text-xs font-bold transition"
+            >
+              {deductingOrder ? 'Deducting...' : 'Deduct Stock'}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

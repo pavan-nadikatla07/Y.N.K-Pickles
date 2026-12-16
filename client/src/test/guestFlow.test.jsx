@@ -8,7 +8,7 @@ import App from '../App.jsx';
 import { ToastProvider } from '../context/ToastContext.jsx';
 import { AuthProvider } from '../context/AuthContext.jsx';
 import { CartProvider } from '../context/CartContext.jsx';
-import { GUEST_CART_STORAGE_KEY, loadGuestCartFromStorage } from '../utils/cart.js';
+import { GUEST_CART_STORAGE_KEY, loadGuestCartFromStorage, getEffectivePurchaseOptions } from '../utils/cart.js';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -108,6 +108,7 @@ const renderAppAt = async (initialPath = '/') => {
 };
 
 describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () => {
+  let mockProducts = [];
   let mockAuthUser = null;
   let capturedAdminSaveBody = null;
   let capturedPricePatchBody = null;
@@ -126,6 +127,7 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
+    mockProducts = structuredClone(MOCK_PRODUCTS);
     mockAuthUser = null;
     capturedAdminSaveBody = null;
     capturedPricePatchBody = null;
@@ -166,11 +168,15 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
       if (urlStr.includes('/api/v1/products/validate-cart')) {
         const body = JSON.parse(options.body || '{}');
         const items = (body.items || []).map((reqItem) => {
-          const prod = MOCK_PRODUCTS.find((p) => p._id === reqItem.productId);
+          const prod = mockProducts.find((p) => p._id === reqItem.productId);
           const reqPackId = reqItem.packSizeId || reqItem.optionId;
-          const opt = prod?.availableQuantities.find((o) => o._id === reqPackId);
+          const opts = prod ? getEffectivePurchaseOptions(prod) : [];
+          const opt = opts.find((o) => o.packSizeId === reqPackId);
           const pricePerPack = opt ? opt.price : 0;
           const numberOfPacks = Number(reqItem.numberOfPacks ?? reqItem.packs) || 1;
+          const availableStock = opt ? opt.availableStock : 0;
+          const isOutOfStock = !prod || !prod.isActive || !opt || availableStock <= 0;
+          const exceeds = Boolean(prod && opt && availableStock > 0 && numberOfPacks > availableStock);
           return {
             cartItemKey: `${reqItem.productId}::${reqPackId}`,
             productId: reqItem.productId,
@@ -180,17 +186,45 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
             packSize: opt ? opt.label : reqItem.packSize,
             pricePerPack,
             numberOfPacks,
+            availableStock,
+            hasPackSpecificStock: Boolean(opt && opt.stock !== null && opt.stock !== undefined),
             subtotal: pricePerPack * numberOfPacks,
-            hasStockIssue: !prod || !opt || prod.stockQuantity <= 0,
-            stockIssueReason: !prod || !opt ? 'Unavailable' : null,
-            product: prod || null
+            hasStockIssue: isOutOfStock || exceeds,
+            stockIssueReason: !prod || !opt
+              ? 'Unavailable'
+              : availableStock <= 0
+              ? 'Out of stock'
+              : exceeds
+              ? `Max available: ${availableStock} ${availableStock === 1 ? 'pack' : 'packs'} (requested ${numberOfPacks})`
+              : null,
+            product: prod ? { ...prod, availableQuantities: opts } : null
           };
         });
         const grandTotal = items.reduce((s, i) => s + (i.hasStockIssue ? 0 : i.subtotal), 0);
         const hasIssues = items.some((i) => i.hasStockIssue);
         const issues = items
           .filter((i) => i.hasStockIssue)
-          .map((i) => `${i.productName || 'Product'}: ${i.stockIssueReason || 'Unavailable'}`);
+          .map((i) =>
+            i.stockIssueReason?.startsWith('Max available:')
+              ? `"${i.productName} (${i.packSize})": Only ${i.availableStock} ${
+                  i.availableStock === 1 ? 'pack is' : 'packs are'
+                } available in stock (requested: ${i.numberOfPacks}).`
+              : `${i.productName || 'Product'}: ${i.stockIssueReason || 'Unavailable'}`
+          );
+        if (body.strict && hasIssues) {
+          return {
+            ok: false,
+            status: 400,
+            json: async () => ({
+              success: false,
+              code: 'STOCK_VALIDATION_FAILED',
+              message: issues[0] || 'Insufficient stock',
+              valid: false,
+              issues,
+              cart: { items, grandTotal, hasIssues, issues }
+            })
+          };
+        }
         return {
           ok: true,
           status: 200,
@@ -202,10 +236,18 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
         };
       }
       if (urlStr.includes('/api/v1/products')) {
+        const formatted = mockProducts.map((p) => {
+          const opts = getEffectivePurchaseOptions(p);
+          return {
+            ...p,
+            availableQuantities: opts,
+            isStockAvailable: p.isActive !== false && opts.some((o) => o.availableStock > 0)
+          };
+        });
         return {
           ok: true,
           status: 200,
-          json: async () => ({ success: true, count: MOCK_PRODUCTS.length, products: MOCK_PRODUCTS })
+          json: async () => ({ success: true, count: formatted.length, products: formatted })
         };
       }
       if (urlStr.includes('/api/v1/settings/whatsapp')) {
@@ -318,26 +360,47 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
           })
         };
       }
+      if (urlStr.includes('/api/v1/admin/products/') && urlStr.endsWith('/stock')) {
+        const prodId = urlStr.split('/api/v1/admin/products/')[1].replace('/stock', '');
+        const body = JSON.parse(options.body || '{}');
+        const target = mockProducts.find((p) => p._id === prodId);
+        if (target && Array.isArray(body.packStocks)) {
+          body.packStocks.forEach((ps) => {
+            const opt = target.availableQuantities.find(
+              (o) => String(o._id) === String(ps.packSizeId) || o.label === ps.label
+            );
+            if (opt) opt.stock = ps.stock;
+          });
+          target.stockQuantity = target.availableQuantities.reduce((s, o) => s + (o.stock || 0), 0);
+        } else if (target && body.stockQuantity !== undefined) {
+          target.stockQuantity = body.stockQuantity;
+        }
+        return { ok: true, status: 200, json: async () => ({ success: true, product: target }) };
+      }
       if (urlStr.includes('/api/v1/admin/products/p1')) {
         if (options.method === 'PATCH') {
           capturedAdminSaveBody = options.body;
           return {
             ok: true,
             status: 200,
-            json: async () => ({ success: true, product: MOCK_PRODUCTS[0] })
+            json: async () => ({ success: true, product: mockProducts[0] })
           };
         }
         return {
           ok: true,
           status: 200,
-          json: async () => ({ success: true, product: MOCK_PRODUCTS[0] })
+          json: async () => ({ success: true, product: mockProducts[0] })
         };
       }
       if (urlStr.includes('/api/v1/admin/products')) {
+        const formatted = mockProducts.map((p) => ({
+          ...p,
+          availableQuantities: getEffectivePurchaseOptions(p)
+        }));
         return {
           ok: true,
           status: 200,
-          json: async () => ({ success: true, count: MOCK_PRODUCTS.length, products: MOCK_PRODUCTS })
+          json: async () => ({ success: true, count: formatted.length, products: formatted })
         };
       }
       return {
@@ -1250,5 +1313,184 @@ describe('Separate Pack-Size Cart Items, Checkout & Admin Regression Suite', () 
         Object.defineProperty(window, 'localStorage', originalDescriptor);
       }
     }
+  });
+
+  it('enforces strict per-pack stock limits in Marketplace & Cart (1->3->5 allowed, 6 & manual 8 blocked, 0 disabled)', async () => {
+    // Configure pack-specific stock: 250g=10 packs, 500g=5 packs, 100g=0 packs
+    mockProducts[0] = {
+      ...mockProducts[0],
+      stockQuantity: 15,
+      availableQuantities: [
+        { _id: 'opt-250', label: '250 g', price: 120, stock: 10 },
+        { _id: 'opt-500', label: '500 g', price: 220, stock: 5 },
+        { _id: 'opt-0', label: '100 g', price: 60, stock: 0 }
+      ]
+    };
+
+    const marketView = await renderAppAt('/');
+
+    // Zero-stock pack size (100 g) shows Out of Stock & disables Add to Cart
+    const radios = Array.from(
+      marketView.container.querySelectorAll('[aria-label="Select Pack Size for Mango Pickle"] button[role="radio"]')
+    );
+    await act(async () => {
+      radios.find((b) => b.textContent.includes('100 g')).click();
+    });
+    const zeroAddBtn = Array.from(marketView.container.querySelectorAll('button')).find(
+      (b) => b.textContent.trim() === 'Out of Stock'
+    );
+    expect(zeroAddBtn).toBeDefined();
+    expect(zeroAddBtn.disabled).toBe(true);
+
+    // Select 500 g (stock = 5 packs): plus button stops strictly at 5
+    await act(async () => {
+      radios.find((b) => b.textContent.includes('500 g')).click();
+    });
+    expect(marketView.container.textContent).toContain('Available: 5 packs');
+
+    const incBtn = marketView.container.querySelector('button[aria-label="Increase packs for Mango Pickle"]');
+    const add500Btn = () =>
+      Array.from(marketView.container.querySelectorAll('button')).find(
+        (b) => b.textContent.includes('Add to Cart') && b.textContent.includes('500 g')
+      );
+
+    // Add 1 pack initially
+    await act(async () => {
+      add500Btn().click();
+    });
+    expect(marketView.container.textContent).toContain('Available: 5 packs (4 left)');
+
+    // Try clicking + 10 times on Marketplace -> capped at remaining 4 (total 5) and + button disables!
+    for (let i = 0; i < 6; i++) {
+      await act(async () => {
+        if (!incBtn.disabled) incBtn.click();
+      });
+    }
+    expect(incBtn.disabled).toBe(true);
+
+    await marketView.unmount();
+
+    // Navigate to Cart and test 1 -> 3 -> 5 allowed, 6 blocked, manual 8 blocked, 0 blocked
+    const cartView = await renderAppAt('/cart');
+    expect(cartView.container.querySelector('[data-testid="max-stock-p1::opt-500"]').textContent).toContain(
+      'Max available: 5 packs'
+    );
+
+    const cartIncBtn = cartView.container.querySelector(
+      'button[aria-label="Increase packs for Mango Pickle (500 g)"]'
+    );
+    // 1 -> 3 -> 5
+    for (let k = 0; k < 4; k++) {
+      await act(async () => {
+        cartIncBtn.click();
+      });
+    }
+    expect(cartView.container.querySelector('[data-testid="packs-p1::opt-500"]').textContent).toBe('5');
+    // At stock 5: + button is disabled so increasing to 6 is blocked!
+    expect(cartIncBtn.disabled).toBe(true);
+
+    // Manual input entry of 8 -> strictly blocked & Proceed to Order disabled!
+    const packInput = cartView.container.querySelector('[data-testid="pack-input-p1::opt-500"]');
+    const inputSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await act(async () => {
+      inputSetter.call(packInput, '8');
+      packInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(cartView.container.querySelector('[data-testid="pack-error-p1::opt-500"]').textContent).toContain(
+      'exceeds maximum available stock (5 packs)'
+    );
+    expect(cartView.container.querySelector('[data-testid="packs-p1::opt-500"]').textContent).toBe('5');
+    const proceedBtn = Array.from(cartView.container.querySelectorAll('button')).find((b) =>
+      b.textContent.includes('Proceed to Order')
+    );
+    expect(proceedBtn.disabled).toBe(true);
+
+    // Manual entry of 0 -> rejected; never sets quantity to 0
+    await act(async () => {
+      inputSetter.call(packInput, '0');
+      packInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(cartView.container.querySelector('[data-testid="packs-p1::opt-500"]').textContent).toBe('5');
+    expect(cartView.container.querySelector('[data-testid="pack-error-p1::opt-500"]').textContent).toContain(
+      'at least 1 pack'
+    );
+
+    // Fix input back to 5 -> valid again
+    await act(async () => {
+      inputSetter.call(packInput, '5');
+      packInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(proceedBtn.disabled).toBe(false);
+
+    await cartView.unmount();
+
+    // Simulate admin reducing stock for 500g from 5 -> 2 after customer loaded checkout!
+    const checkoutView = await renderAppAt('/checkout');
+    const nameEl = checkoutView.container.querySelector('#checkout-name');
+    const phoneEl = checkoutView.container.querySelector('#checkout-phone');
+    const addrEl = checkoutView.container.querySelector('#checkout-address');
+    const taSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    await act(async () => {
+      inputSetter.call(nameEl, 'Kiran');
+      nameEl.dispatchEvent(new Event('input', { bubbles: true }));
+      inputSetter.call(phoneEl, '9876543210');
+      phoneEl.dispatchEvent(new Event('input', { bubbles: true }));
+      taSetter.call(addrEl, '12 Main Road, Tanuku');
+      addrEl.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Backend stock drops to 2 right before customer clicks Place Order with WhatsApp
+    mockProducts[0].availableQuantities[1].stock = 2;
+
+    await act(async () => {
+      checkoutView.container
+        .querySelector('form')
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flushTimersAndPromises();
+
+    // WhatsApp MUST NOT open, cart quantity is NOT silently altered, and updated limit is shown
+    expect(window.open).not.toHaveBeenCalled();
+    expect(checkoutView.container.textContent).toContain('Cart Verification Required');
+    expect(checkoutView.container.textContent).toContain('Only 2 packs are available');
+    expect(JSON.parse(localStorage.getItem(GUEST_CART_STORAGE_KEY))[0].numberOfPacks).toBe(5);
+
+    await checkoutView.unmount();
+  });
+
+  it('lets admin update individual pack-size stock from AdminStockPage and reflects immediately in storefront', async () => {
+    mockAuthUser = { id: 'admin-1', name: 'Admin YNK', role: 'admin' };
+    mockProducts[0] = {
+      ...mockProducts[0],
+      stockQuantity: 15,
+      availableQuantities: [
+        { _id: 'opt-250', label: '250 g', price: 120, stock: 10 },
+        { _id: 'opt-500', label: '500 g', price: 220, stock: 5 }
+      ]
+    };
+
+    const stockView = await renderAppAt('/admin/stock');
+    const pack500Input = stockView.container.querySelector('input[aria-label="Mango Pickle 500 g stock"]');
+    expect(pack500Input).not.toBeNull();
+    expect(pack500Input.value).toBe('5');
+
+    const inputSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    await act(async () => {
+      inputSetter.call(pack500Input, '0');
+      pack500Input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const saveBtn = Array.from(stockView.container.querySelectorAll('button')).find(
+      (b) => b.textContent.includes('Save Stock') && !b.disabled
+    );
+    await act(async () => {
+      saveBtn.click();
+    });
+    await flushTimersAndPromises();
+
+    expect(mockProducts[0].availableQuantities[1].stock).toBe(0);
+    expect(mockProducts[0].availableQuantities[0].stock).toBe(10);
+
+    await stockView.unmount();
   });
 });

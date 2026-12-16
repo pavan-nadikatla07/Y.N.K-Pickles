@@ -39,11 +39,11 @@ export const AdminProductFormPage = () => {
   const [isActive, setIsActive] = useState(true);
   const [isLegacyProduct, setIsLegacyProduct] = useState(false);
 
-  // Admin-configured predefined pack sizes & prices
+  // Admin-configured predefined pack sizes, prices, and optional per-pack stock
   const [availableQuantities, setAvailableQuantities] = useState([
-    { label: '250 g', price: '' },
-    { label: '500 g', price: '' },
-    { label: '1 kg', price: '' }
+    { label: '250 g', price: '', stock: '' },
+    { label: '500 g', price: '', stock: '' },
+    { label: '1 kg', price: '', stock: '' }
   ]);
 
   // Image handling: File upload or existing URL
@@ -57,18 +57,18 @@ export const AdminProductFormPage = () => {
       if (!hasAnyPrice) {
         if (unit === 'kg') {
           setAvailableQuantities([
-            { label: '250 g', price: '' },
-            { label: '500 g', price: '' },
-            { label: '1 kg', price: '' }
+            { label: '250 g', price: '', stock: '' },
+            { label: '500 g', price: '', stock: '' },
+            { label: '1 kg', price: '', stock: '' }
           ]);
         } else if (unit === 'g') {
           setAvailableQuantities([
-            { label: '100 g', price: '' },
-            { label: '250 g', price: '' },
-            { label: '500 g', price: '' }
+            { label: '100 g', price: '', stock: '' },
+            { label: '250 g', price: '', stock: '' },
+            { label: '500 g', price: '', stock: '' }
           ]);
         } else {
-          setAvailableQuantities([{ label: '1 piece', price: '' }]);
+          setAvailableQuantities([{ label: '1 piece', price: '', stock: '' }]);
         }
       }
     }
@@ -94,7 +94,8 @@ export const AdminProductFormPage = () => {
                 p.availableQuantities.map((opt) => ({
                   _id: opt._id,
                   label: opt.label || '',
-                  price: opt.price !== undefined ? String(opt.price) : ''
+                  price: opt.price !== undefined ? String(opt.price) : '',
+                  stock: opt.stock !== null && opt.stock !== undefined ? String(opt.stock) : ''
                 }))
               );
               setIsLegacyProduct(false);
@@ -107,7 +108,8 @@ export const AdminProductFormPage = () => {
               setAvailableQuantities([
                 {
                   label: fallbackLabel,
-                  price: p.price !== undefined && p.price !== null ? String(p.price) : ''
+                  price: p.price !== undefined && p.price !== null ? String(p.price) : '',
+                  stock: ''
                 }
               ]);
               setIsLegacyProduct(true);
@@ -156,7 +158,7 @@ export const AdminProductFormPage = () => {
         return;
       }
     }
-    setAvailableQuantities((prev) => [...prev, { label: presetLabel, price: '' }]);
+    setAvailableQuantities((prev) => [...prev, { label: presetLabel, price: '', stock: '' }]);
   };
 
   const handleRemoveOption = (index) => {
@@ -209,15 +211,34 @@ export const AdminProductFormPage = () => {
         label,
         price: Math.round(parsedOptPrice * 100) / 100
       };
+      if (opt.stock !== undefined && opt.stock !== null && String(opt.stock).trim() !== '') {
+        const parsedPackStock = Number(opt.stock);
+        if (!Number.isFinite(parsedPackStock) || parsedPackStock < 0 || !Number.isInteger(parsedPackStock)) {
+          error(`Pack stock for "${label}" must be a whole non-negative number of packs.`);
+          return;
+        }
+        entry.stock = Math.floor(parsedPackStock);
+      } else {
+        entry.stock = null;
+      }
       if (opt._id) entry._id = opt._id;
       cleanedOptions.push(entry);
     }
 
-    const parsedStock = parseFloat(stockQuantity);
-    if (isNaN(parsedStock) || parsedStock < 0) {
+    const hasAnyExplicitPackStock = cleanedOptions.some(
+      (opt) => opt.stock !== null && opt.stock !== undefined
+    );
+    const allExplicitPackStock = cleanedOptions.every(
+      (opt) => opt.stock !== null && opt.stock !== undefined
+    );
+    const parsedStock = allExplicitPackStock
+      ? cleanedOptions.reduce((sum, opt) => sum + (opt.stock || 0), 0)
+      : parseFloat(stockQuantity);
+    if (!hasAnyExplicitPackStock && (isNaN(parsedStock) || parsedStock < 0)) {
       error('Stock quantity cannot be negative.');
       return;
     }
+    const safeStockQty = isNaN(parsedStock) || parsedStock < 0 ? 0 : parsedStock;
 
     if (!isEdit && !imageFile && !imagePreview) {
       error('Product image is required.');
@@ -236,7 +257,7 @@ export const AdminProductFormPage = () => {
       formData.append('priceBasis', '1');
       formData.append('priceBasisUnit', baseOption.label);
       formData.append('availableQuantities', JSON.stringify(cleanedOptions));
-      formData.append('stockQuantity', parsedStock.toString());
+      formData.append('stockQuantity', safeStockQty.toString());
       formData.append('minPurchaseQty', '1');
       formData.append('purchaseIncrement', '1');
       formData.append('isActive', isActive);
@@ -485,7 +506,7 @@ export const AdminProductFormPage = () => {
                   key={option._id || `opt-${idx}`}
                   className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center p-3 rounded-2xl bg-stone-50 border border-stone-200"
                 >
-                  <div className="sm:col-span-6">
+                  <div className="sm:col-span-4">
                     <label className="block text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">
                       Pack Size / Quantity #{idx + 1} *
                     </label>
@@ -500,7 +521,7 @@ export const AdminProductFormPage = () => {
                     />
                   </div>
 
-                  <div className="sm:col-span-5">
+                  <div className="sm:col-span-4">
                     <label className="block text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">
                       Price per Pack (₹ INR) *
                     </label>
@@ -520,6 +541,22 @@ export const AdminProductFormPage = () => {
                         className="w-full pl-7 pr-3.5 py-2 rounded-xl bg-white border border-stone-200 text-sm font-bold font-mono text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
                       />
                     </div>
+                  </div>
+
+                  <div className="sm:col-span-3">
+                    <label className="block text-[10px] font-bold text-stone-500 uppercase tracking-wider mb-1">
+                      Pack Stock (Packs)
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      value={option.stock ?? ''}
+                      onChange={(e) => handleOptionChange(idx, 'stock', e.target.value)}
+                      placeholder="e.g. 10"
+                      aria-label={`Pack stock ${idx + 1}`}
+                      className="w-full px-3.5 py-2 rounded-xl bg-white border border-stone-200 text-sm font-bold font-mono text-stone-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                    />
                   </div>
 
                   <div className="sm:col-span-1 flex justify-end sm:pt-4">
@@ -553,6 +590,17 @@ export const AdminProductFormPage = () => {
                     >
                       <span>{opt.label}</span>
                       <span className="text-amber-700">– {formatCurrency(opt.price)}</span>
+                      {opt.stock !== '' && opt.stock !== undefined && opt.stock !== null && (
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded-md ${
+                            Number(opt.stock) <= 0
+                              ? 'bg-red-100 text-red-700'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {Number(opt.stock) <= 0 ? 'Out of stock' : `${opt.stock} packs`}
+                        </span>
+                      )}
                     </span>
                   ))}
                 </div>

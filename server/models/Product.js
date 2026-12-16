@@ -12,6 +12,11 @@ const purchaseOptionSchema = new mongoose.Schema(
       type: Number,
       required: [true, 'Pack price is required'],
       min: [0.01, 'Pack price must be greater than 0']
+    },
+    stock: {
+      type: Number,
+      min: [0, 'Pack stock cannot be negative'],
+      default: null
     }
   },
   { _id: true }
@@ -101,9 +106,29 @@ const productSchema = new mongoose.Schema(
   }
 );
 
-// Keep isStockAvailable in sync with stockQuantity
+// Keep isStockAvailable (and aggregate pack stock count) in sync cleanly
 productSchema.pre('save', function (next) {
-  this.isStockAvailable = this.stockQuantity > 0;
+  const opts = Array.isArray(this.availableQuantities) ? this.availableQuantities : [];
+  const hasExplicitPackStocks = opts.some(
+    (o) => o && o.stock !== null && o.stock !== undefined && Number.isFinite(Number(o.stock))
+  );
+
+  if (hasExplicitPackStocks) {
+    const allExplicit = opts.every(
+      (o) => o && o.stock !== null && o.stock !== undefined && Number.isFinite(Number(o.stock))
+    );
+    if (allExplicit && opts.length > 0) {
+      this.stockQuantity = opts.reduce((sum, o) => sum + Math.max(0, Math.floor(Number(o.stock) || 0)), 0);
+    }
+    this.isStockAvailable = opts.some((o) => {
+      if (o && o.stock !== null && o.stock !== undefined && Number.isFinite(Number(o.stock))) {
+        return Number(o.stock) > 0;
+      }
+      return this.stockQuantity > 0;
+    });
+  } else {
+    this.isStockAvailable = this.stockQuantity > 0;
+  }
   next();
 });
 

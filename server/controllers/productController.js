@@ -28,11 +28,17 @@ export const getActiveProducts = async (req, res, next) => {
       .lean();
 
     // Map availability and authoritative predefined pack options accurately
-    const formatted = products.map((p) => ({
-      ...p,
-      availableQuantities: getEffectivePurchaseOptions(p),
-      isStockAvailable: p.stockQuantity > 0 && p.isStockAvailable !== false
-    }));
+    const formatted = products.map((p) => {
+      const effectiveOptions = getEffectivePurchaseOptions(p);
+      return {
+        ...p,
+        availableQuantities: effectiveOptions,
+        isStockAvailable:
+          p.isActive !== false &&
+          p.isStockAvailable !== false &&
+          effectiveOptions.some((opt) => opt.availableStock > 0)
+      };
+    });
 
     res.status(200).json({
       success: true,
@@ -62,12 +68,16 @@ export const getProductById = async (req, res, next) => {
       });
     }
 
+    const effectiveOptions = getEffectivePurchaseOptions(product);
     res.status(200).json({
       success: true,
       product: {
         ...product,
-        availableQuantities: getEffectivePurchaseOptions(product),
-        isStockAvailable: product.stockQuantity > 0 && product.isStockAvailable !== false
+        availableQuantities: effectiveOptions,
+        isStockAvailable:
+          product.isActive !== false &&
+          product.isStockAvailable !== false &&
+          effectiveOptions.some((opt) => opt.availableStock > 0)
       }
     });
   } catch (error) {
@@ -82,7 +92,7 @@ export const getProductById = async (req, res, next) => {
  */
 export const validateGuestCart = async (req, res, next) => {
   try {
-    const { items } = req.body;
+    const { items, strict = false } = req.body;
 
     if (!Array.isArray(items)) {
       return res.status(400).json({
@@ -92,6 +102,15 @@ export const validateGuestCart = async (req, res, next) => {
     }
 
     if (items.length === 0) {
+      if (strict) {
+        return res.status(400).json({
+          success: false,
+          code: 'EMPTY_CART',
+          message: 'Cart is empty. Add products before ordering.',
+          valid: false,
+          cart: { items: [], grandTotal: 0, hasIssues: false, issues: [] }
+        });
+      }
       return res.status(200).json({
         success: true,
         valid: true,
@@ -116,6 +135,17 @@ export const validateGuestCart = async (req, res, next) => {
     const productsById = new Map(dbProducts.map((p) => [String(p._id), p]));
 
     const result = validateGuestCartItems(items, productsById);
+
+    if (strict && result.hasIssues) {
+      return res.status(400).json({
+        success: false,
+        code: 'STOCK_VALIDATION_FAILED',
+        message: result.issues[0] || 'One or more items in your cart exceed available stock.',
+        valid: false,
+        issues: result.issues,
+        cart: result
+      });
+    }
 
     res.status(200).json({
       success: true,

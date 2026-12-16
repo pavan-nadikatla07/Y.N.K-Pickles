@@ -69,13 +69,6 @@ export const addToCart = async (req, res, next) => {
       });
     }
 
-    if (product.stockQuantity <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: `"${product.name}" is currently out of stock.`
-      });
-    }
-
     const options = getEffectivePurchaseOptions(product);
     const requestedPackId = String(packSizeId || optionId || '').trim();
     const matchedOption = requestedPackId
@@ -91,6 +84,19 @@ export const addToCart = async (req, res, next) => {
 
     const resolvedPackId = matchedOption ? matchedOption.packSizeId : 'default';
     const resolvedPackSize = matchedOption ? matchedOption.label : product.priceBasisUnit || '';
+    const isPackSpecificStock = Boolean(
+      matchedOption && matchedOption.stock !== null && matchedOption.stock !== undefined
+    );
+    const optionAvailablePacks = matchedOption
+      ? matchedOption.availableStock
+      : Math.floor(product.stockQuantity || 0);
+
+    if (optionAvailablePacks <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: `"${product.name} (${resolvedPackSize})" is currently out of stock.`
+      });
+    }
 
     const rawPacks = numberOfPacks ?? packs;
     const packsToAdd =
@@ -128,20 +134,26 @@ export const addToCart = async (req, res, next) => {
     if (existingIndex > -1) {
       newTotalQty = Math.round((cart.items[existingIndex].quantity + qtyToAdd) * 1000) / 1000;
       newTotalPacks = (cart.items[existingIndex].numberOfPacks || 1) + packsToAdd;
-      if (newTotalQty > product.stockQuantity) {
+      const exceeds = isPackSpecificStock
+        ? newTotalPacks > optionAvailablePacks
+        : newTotalQty > product.stockQuantity || newTotalPacks > optionAvailablePacks;
+      if (exceeds) {
         return res.status(400).json({
           success: false,
-          message: `Cannot add more. Available stock for "${product.name}" is ${product.stockQuantity} ${product.measurementUnit}.`
+          message: `Cannot add more. Maximum available stock for "${product.name} (${resolvedPackSize})" is ${optionAvailablePacks} ${optionAvailablePacks === 1 ? 'pack' : 'packs'}.`
         });
       }
       cart.items[existingIndex].quantity = newTotalQty;
       cart.items[existingIndex].numberOfPacks = newTotalPacks;
       cart.items[existingIndex].packSize = resolvedPackSize;
     } else {
-      if (newTotalQty > product.stockQuantity) {
+      const exceeds = isPackSpecificStock
+        ? newTotalPacks > optionAvailablePacks
+        : newTotalQty > product.stockQuantity || newTotalPacks > optionAvailablePacks;
+      if (exceeds) {
         return res.status(400).json({
           success: false,
-          message: `Requested quantity exceeds available stock of ${product.stockQuantity} ${product.measurementUnit}.`
+          message: `Requested ${newTotalPacks} packs exceeds available stock of ${optionAvailablePacks} ${optionAvailablePacks === 1 ? 'pack' : 'packs'} for "${product.name} (${resolvedPackSize})".`
         });
       }
       cart.items.push({
@@ -218,15 +230,23 @@ export const updateCartItem = async (req, res, next) => {
           message: 'Product is no longer active.'
         });
       }
+      const options = getEffectivePurchaseOptions(product);
+      const itemPackId = String(cart.items[existingIndex].packSizeId || 'default');
+      const matchedOpt = options.find((opt) => opt.packSizeId === itemPackId) || options[0] || null;
+      const optionMaxPacks = matchedOpt ? matchedOpt.availableStock : Math.floor(product.stockQuantity || 0);
+      const isPackSpecific = Boolean(matchedOpt && matchedOpt.stock !== null && matchedOpt.stock !== undefined);
       const unitAmt = parsePackAmountInProductUnit(
         cart.items[existingIndex].packSize,
         product.measurementUnit
       );
       const newQty = unitAmt !== null ? Math.round(unitAmt * parsedPacks * 1000) / 1000 : parsedPacks;
-      if (newQty > product.stockQuantity) {
+      const exceeds = isPackSpecific
+        ? parsedPacks > optionMaxPacks
+        : newQty > product.stockQuantity || parsedPacks > optionMaxPacks;
+      if (exceeds) {
         return res.status(400).json({
           success: false,
-          message: `Cannot exceed available stock of ${product.stockQuantity} ${product.measurementUnit}.`
+          message: `Cannot exceed available stock of ${optionMaxPacks} ${optionMaxPacks === 1 ? 'pack' : 'packs'} for "${product.name} (${cart.items[existingIndex].packSize || ''})".`
         });
       }
       cart.items[existingIndex].numberOfPacks = parsedPacks;

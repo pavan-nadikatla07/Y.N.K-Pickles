@@ -42,6 +42,7 @@ export const AdminProductsPage = () => {
   // Quick Stock Modal State
   const [stockModalProduct, setStockModalProduct] = useState(null);
   const [editStock, setEditStock] = useState('');
+  const [editPackStocks, setEditPackStocks] = useState([]);
   const [savingStock, setSavingStock] = useState(false);
 
   // Deletion Candidate Modal State
@@ -86,7 +87,8 @@ export const AdminProductsPage = () => {
         product.availableQuantities.map((opt) => ({
           _id: opt._id,
           label: opt.label || '',
-          price: opt.price !== undefined ? String(opt.price) : ''
+          price: opt.price !== undefined ? String(opt.price) : '',
+          stock: opt.stock !== undefined ? opt.stock : null
         }))
       );
     } else {
@@ -122,7 +124,11 @@ export const AdminProductsPage = () => {
             error(`Please enter a valid positive price for "${label || 'pack option'}".`);
             return;
           }
-          const entry = { label, price: Math.round(parsedOptPrice * 100) / 100 };
+          const entry = {
+            label,
+            price: Math.round(parsedOptPrice * 100) / 100,
+            ...(opt.stock !== undefined ? { stock: opt.stock } : {})
+          };
           if (opt._id) entry._id = opt._id;
           cleaned.push(entry);
         }
@@ -165,6 +171,17 @@ export const AdminProductsPage = () => {
   const openStockModal = (product) => {
     setStockModalProduct(product);
     setEditStock(product.stockQuantity.toString());
+    if (Array.isArray(product.availableQuantities) && product.availableQuantities.length > 0) {
+      setEditPackStocks(
+        product.availableQuantities.map((opt) => ({
+          packSizeId: opt._id || opt.packSizeId || opt.label,
+          label: opt.label,
+          stock: opt.stock !== null && opt.stock !== undefined ? String(opt.stock) : ''
+        }))
+      );
+    } else {
+      setEditPackStocks([]);
+    }
   };
 
   // Submit Quick Stock Change
@@ -172,19 +189,44 @@ export const AdminProductsPage = () => {
     e.preventDefault();
     if (!stockModalProduct) return;
 
+    const packStocksPayload = [];
+    for (const ps of editPackStocks) {
+      if (String(ps.stock).trim() === '') {
+        packStocksPayload.push({
+          packSizeId: ps.packSizeId,
+          label: ps.label,
+          stock: null
+        });
+      } else {
+        const val = Number(ps.stock);
+        if (!Number.isFinite(val) || val < 0 || !Number.isInteger(val)) {
+          error(`Pack stock for "${ps.label}" must be a whole non-negative number.`);
+          return;
+        }
+        packStocksPayload.push({
+          packSizeId: ps.packSizeId,
+          label: ps.label,
+          stock: Math.floor(val)
+        });
+      }
+    }
+
+    const usesPackStocks = packStocksPayload.some((p) => p.stock !== null);
     const parsedStock = parseFloat(editStock);
-    if (isNaN(parsedStock) || parsedStock < 0) {
+    if (!usesPackStocks && (isNaN(parsedStock) || parsedStock < 0)) {
       error('Please enter a valid non-negative stock quantity.');
       return;
     }
 
     try {
       setSavingStock(true);
-      const res = await api.updateStock(stockModalProduct._id, parsedStock);
+      const payload =
+        packStocksPayload.length > 0 && usesPackStocks
+          ? { packStocks: packStocksPayload }
+          : { stockQuantity: parsedStock, ...(packStocksPayload.length > 0 ? { packStocks: packStocksPayload } : {}) };
+      const res = await api.updateStock(stockModalProduct._id, payload);
       if (res.success) {
-        success(
-          `Stock for "${stockModalProduct.name}" updated to ${parsedStock} ${stockModalProduct.measurementUnit}.`
-        );
+        success(`Stock for "${stockModalProduct.name}" updated cleanly.`);
         setStockModalProduct(null);
         fetchProducts();
       }
@@ -763,18 +805,53 @@ export const AdminProductsPage = () => {
             </div>
 
             <form onSubmit={handleSaveStock} className="space-y-4">
+              {editPackStocks.length > 0 && (
+                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider">
+                    Per-Pack-Size Stock (Packs)
+                  </label>
+                  {editPackStocks.map((ps, idx) => (
+                    <div
+                      key={ps.packSizeId || idx}
+                      className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-stone-50 border border-stone-200"
+                    >
+                      <span className="text-xs font-extrabold text-stone-800">{ps.label}</span>
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="Legacy unit stock"
+                        value={ps.stock}
+                        onChange={(e) =>
+                          setEditPackStocks((prev) =>
+                            prev.map((row, rIdx) =>
+                              rIdx === idx ? { ...row, stock: e.target.value } : row
+                            )
+                          )
+                        }
+                        aria-label={`Stock for ${ps.label}`}
+                        className="w-28 px-2.5 py-1 rounded-lg bg-white border border-stone-200 text-xs font-bold font-mono text-stone-900"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-bold text-stone-700 uppercase tracking-wider mb-1.5">
-                  Available Quantity ({stockModalProduct.measurementUnit})
+                  {editPackStocks.some((p) => String(p.stock).trim() !== '')
+                    ? 'Total Pack Count (Auto-synced from pack stocks)'
+                    : `Available Quantity (${stockModalProduct.measurementUnit})`}
                 </label>
                 <input
                   type="number"
                   min="0"
+                  step="any"
                   value={editStock}
                   onChange={(e) => setEditStock(e.target.value)}
-                  required
-                  autoFocus
-                  className="w-full px-4 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-sm font-bold text-stone-900 font-mono"
+                  disabled={editPackStocks.some((p) => String(p.stock).trim() !== '')}
+                  required={!editPackStocks.some((p) => String(p.stock).trim() !== '')}
+                  className="w-full px-4 py-2.5 rounded-xl bg-stone-50 border border-stone-200 text-sm font-bold text-stone-900 font-mono disabled:opacity-60"
                 />
               </div>
 
